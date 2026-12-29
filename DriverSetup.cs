@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.IO;
 using System.IO.Compression;
 using System.Security.Cryptography;
@@ -7,6 +7,8 @@ using System.ComponentModel;
 using System.Xml;
 using System.Text;
 using System.Security.Principal;
+using System.Diagnostics;
+using System.Collections.Generic;
 
 static class DriverSetup {
   const string HardwareId=@"ROOT\MTTVDD";
@@ -16,23 +18,75 @@ static class DriverSetup {
   [DllImport("setupapi.dll",SetLastError=true)] static extern bool SetupDiEnumDeviceInfo(IntPtr list,uint index,ref Device d);
   [DllImport("setupapi.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool SetupDiGetDeviceRegistryProperty(IntPtr list,ref Device dev,int prop,out uint type,byte[] data,int size,out uint required);
   [DllImport("setupapi.dll")] static extern bool SetupDiDestroyDeviceInfoList(IntPtr list);
-  static bool Present(){
+  [DllImport("setupapi.dll",CharSet=CharSet.Unicode,SetLastError=true)] static extern bool SetupDiGetDeviceInstanceId(IntPtr list,ref Device dev,StringBuilder id,int count,out uint needed);
+  static List<string> PresentIds(){
     Guid cls=new Guid("4D36E968-E325-11CE-BFC1-08002BE10318");
     IntPtr list=SetupDiGetClassDevs(ref cls,IntPtr.Zero,IntPtr.Zero,2);
     if(list==new IntPtr(-1))throw new Win32Exception(Marshal.GetLastWin32Error());
+    var ids=new List<string>();
     try {
       for(uint i=0;;i++){
         Device d=new Device{size=Marshal.SizeOf(typeof(Device))};
         if(!SetupDiEnumDeviceInfo(list,i,ref d)){
-          int e=Marshal.GetLastWin32Error();if(e==259)return false;throw new Win32Exception(e);
+          int e=Marshal.GetLastWin32Error();if(e==259)return ids;throw new Win32Exception(e);
         }
         byte[] raw=new byte[8192];uint t,n;
         if(SetupDiGetDeviceRegistryProperty(list,ref d,1,out t,raw,raw.Length,out n)){
           foreach(string id in Encoding.Unicode.GetString(raw,0,(int)Math.Min(n,(uint)raw.Length)).Split('\0'))
-            if(String.Equals(id,HardwareId,StringComparison.OrdinalIgnoreCase))return true;
+            if(String.Equals(id,HardwareId,StringComparison.OrdinalIgnoreCase)){
+              var name=new StringBuilder(1024);uint needed;
+              if(!SetupDiGetDeviceInstanceId(list,ref d,name,name.Capacity,out needed))throw new Win32Exception(Marshal.GetLastWin32Error());
+              ids.Add(name.ToString());break;
+            }
         }
       }
     } finally {SetupDiDestroyDeviceInfoList(list);}
+  }
+  static bool Present(){return PresentIds().Count>0;}
+  static string ConfigPath(){return Path.Combine(Path.GetPathRoot(Environment.SystemDirectory),"VirtualDisplayDriver","vdd_settings.xml");}
+  static XmlDocument LoadConfig(string path){
+    var doc=new XmlDocument();doc.PreserveWhitespace=true;doc.XmlResolver=null;doc.Load(path);
+    if(doc.SelectSingleNode("/vdd_settings/monitors/count")==null||doc.SelectSingleNode("/vdd_settings/resolutions")==null)
+      throw new Exception("Unexpected VDD configuration.");
+    return doc;
+  }
+  static bool AddResolution(XmlDocument doc,int w,int h){
+    var rs=doc.SelectSingleNode("/vdd_settings/resolutions");
+    string xp="resolution[width='"+w+"' and height='"+h+"']";
+    if(rs.SelectSingleNode(xp)!=null)return false;
+    var r=doc.CreateElement("resolution");
+    foreach(var v in new[]{new[]{"width",w.ToString()},new[]{"height",h.ToString()},new[]{"refresh_rate","60"}}){
+      var el=doc.CreateElement(v[0]);el.InnerText=v[1];r.AppendChild(el);
+    }
+    rs.AppendChild(r);return true;
+  }
+  static bool AddCanvas(XmlDocument doc){
+    bool changed=AddResolution(doc,7680,4320);
+    changed=AddResolution(doc,5120,2880)||changed;
+    changed=AddResolution(doc,5120,1440)||changed;
+    return changed;
+  }
+  static void RequireAdmin(){if(!new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))throw new Exception("Driver configuration requires administrator approval.");}
+  static int Restart(string id){
+    var info=new ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"pnputil.exe"),"/restart-device \""+id+"\"");
+    info.UseShellExecute=false;info.CreateNoWindow=true;info.RedirectStandardOutput=true;info.RedirectStandardError=true;
+    using(var p=Process.Start(info)){
+      string output=p.StandardOutput.ReadToEnd()+p.StandardError.ReadToEnd();p.WaitForExit();Log("VDD restart exit="+p.ExitCode+" "+output);return p.ExitCode;
+    }
+  }
+  static int UpgradeCanvas(){
+    RequireAdmin();
+    var ids=PresentIds();if(ids.Count!=1)throw new Exception("Expected one exact VDD driver device.");
+    string path=ConfigPath();var doc=LoadConfig(path);
+    if(doc.SelectSingleNode("/vdd_settings/monitors/count").InnerText.Trim()!="1")throw new Exception("Existing multi-monitor VDD configuration left unchanged.");
+    if(!AddCanvas(doc))return 0;
+    string backup=path+".JieCrop-backup-"+DateTime.Now.ToString("yyyyMMdd-HHmmssfff");
+    string pending=path+".JieCrop-new-"+Guid.NewGuid().ToString("N");
+    doc.Save(pending);File.Replace(pending,path,backup);
+    int result;
+    try{result=Restart(ids[0]);if(result!=0)throw new Exception("Virtual display restart failed.");}
+    catch{File.Copy(backup,path,true);Restart(ids[0]);throw;}
+    Log("Added canvas modes; original configuration backed up.");return 0;
   }
   static void Log(string msg){
     try {File.AppendAllText(Path.Combine(Path.GetTempPath(),"JieCrop-driver-install.log"),DateTime.Now.ToString("s")+" "+msg+Environment.NewLine);}catch{}
@@ -40,6 +94,17 @@ static class DriverSetup {
   static int Main(string[] args){
     try{
       if(args.Length==1&&args[0]=="--detect")return Present()?0:10;
+      if(args.Length==1&&args[0]=="--canvas-needed"){
+        var ids=PresentIds();if(ids.Count!=1)return 20;
+        var doc=LoadConfig(ConfigPath());
+        if(doc.SelectSingleNode("/vdd_settings/monitors/count").InnerText.Trim()!="1")return 20;
+        return AddCanvas(doc)?10:0;
+      }
+      if(args.Length==1&&args[0]=="--upgrade-canvas")return UpgradeCanvas();
+      if(args.Length==2&&args[0]=="--canvas-self-test"){
+        var doc=LoadConfig(args[1]);if(!AddCanvas(doc)||AddCanvas(doc))return 1;
+        return doc.SelectSingleNode("/vdd_settings/monitors/count").InnerText.Trim()=="1"?0:1;
+      }
       if(args.Length!=3||args[0]!="--install")return 2;
       if(Present()){Log("Driver already present; no change.");return 0;}
       if(!new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator))throw new Exception("Driver install requires administrator approval.");
@@ -60,17 +125,10 @@ static class DriverSetup {
         foreach(var entry in archive.Entries)entry.ExtractToFile(Path.Combine(dir,entry.FullName),false);
       }
       string xml=Path.Combine(dir,"vdd_settings.xml");
-      var doc=new XmlDocument();doc.PreserveWhitespace=true;doc.Load(xml);
-      var rs=doc.SelectSingleNode("/vdd_settings/resolutions");
-      if(rs==null)throw new Exception("Missing driver resolution configuration");
-      string xp="resolution[width='"+w+"' and height='"+h+"']";
-      if(rs.SelectSingleNode(xp)==null){
-        var r=doc.CreateElement("resolution");
-        foreach(var v in new[]{new[]{"width",w.ToString()},new[]{"height",h.ToString()},new[]{"refresh_rate","60"}}){
-          var el=doc.CreateElement(v[0]);el.InnerText=v[1];r.AppendChild(el);
-        }
-        rs.AppendChild(r);doc.Save(xml);
-      }
+      var installDoc=LoadConfig(xml);
+      AddResolution(installDoc,w,h);
+      AddCanvas(installDoc);
+      installDoc.Save(xml);
       // Windows SetupAPI validates the signed driver; no test signing or policy changes.
       bool reboot=MirrorDisplaySetup.Install(Path.Combine(dir,"MttVDD.inf"));
       if(!Present())throw new Exception("Driver was not detected after installation.");

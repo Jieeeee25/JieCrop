@@ -5,7 +5,11 @@ from pathlib import Path
 import sys
 import time
 import threading
+import weakref
+from parking_layout import park_layout, valid_layout
+_PARKED = weakref.WeakSet()
 from auto_park import AutoParkDelay
+from mirror_diagnostics import DIAG, CaptureTrace, DiagnosticLog
 import json
 import display_profile
 
@@ -42,6 +46,23 @@ def mirror_log(message):
 
 def pid(h):
     return win32process.GetWindowThreadProcessId(h)[1]
+
+
+def source_executable(pid_value):
+    # Only executable basename, never the absolute path or window title.
+    kernel=c.windll.kernel32
+    kernel.OpenProcess.argtypes=[wt.DWORD,wt.BOOL,wt.DWORD]
+    kernel.OpenProcess.restype=wt.HANDLE
+    kernel.CloseHandle.argtypes=[wt.HANDLE]
+    kernel.QueryFullProcessImageNameW.argtypes=[wt.HANDLE,wt.DWORD,wt.LPWSTR,c.POINTER(wt.DWORD)]
+    process=kernel.OpenProcess(0x1000,False,pid_value)
+    if not process:return None
+    try:
+        buf=c.create_unicode_buffer(32768);length=wt.DWORD(len(buf))
+        if kernel.QueryFullProcessImageNameW(process,0,buf,c.byref(length)):
+            return Path(buf.value).name
+    finally:kernel.CloseHandle(process)
+    return None
 
 
 def virtual_adapter():
@@ -119,6 +140,8 @@ def send_mouse(h, image, point, delta=0):
 class Source:
     def __init__(self, h):
         self.h, self.pid = h, pid(h)
+        self.trace = CaptureTrace(self.h, self.pid)
+        self.trace.event("source_opened",exe=source_executable(self.pid))
         self.views = set()
         self.latest = self.image = None
         self.ended = False
@@ -142,6 +165,7 @@ class Source:
         self.start_capture(self.generation)
 
     def start_capture(self, generation):
+        self.trace.event("capture_start",generation=generation)
         capture = WindowsCapture(window_hwnd=self.h, cursor_capture=False,
                                  minimum_update_interval=CONFIG["capture_interval_ms"])
         def on_frame(frame, control):
@@ -155,10 +179,12 @@ class Source:
                     self.latest = q
                     self.arrived = time.monotonic()
                     self.capture_broken = False
+                    self.trace.frame(data,frame.width,frame.height,self.arrived)
         def on_closed():
             with self.lock:
                 if self.generation == generation and not self.ended:
                     self.capture_broken = True
+                    self.trace.event("capture_closed",generation=generation)
         capture.frame_handler = on_frame
         capture.closed_handler = on_closed
         control = capture.start_free_threaded()
@@ -168,6 +194,7 @@ class Source:
                 self.capture, self.control = capture, control
         if discard:
             control.stop()
+        if not discard:self.trace.event("capture_opened",generation=generation)
         return not discard
 
     def reconnect(self, reason='manual'):
@@ -185,6 +212,7 @@ class Source:
             self.arrived = now
             self.next_retry = now+CONFIG["retry_interval_seconds"]
         self.paused = True
+        if hasattr(self,'trace'):self.trace.event("reconnect_requested",reason=reason,generation=generation)
         mirror_log('capture reconnect '+reason+' source='+str(self.h)+' generation='+str(generation))
         def worker():
             try:
@@ -196,6 +224,7 @@ class Source:
                     mirror_log('capture session opened generation='+str(generation))
             except Exception as e:
                 mirror_log('capture reconnect failed: '+type(e).__name__)
+                if hasattr(self,'trace'):self.trace.event('reconnect_failed',error_type=type(e).__name__,generation=generation)
                 with self.lock:
                     if self.generation == generation:
                         self.capture_broken = True
@@ -224,26 +253,52 @@ class Source:
         work = virtual_work()
         if not work or self.original or not self.valid():
             return False
+        others = [s for s in _PARKED if s is not self and s.original and s.valid()]
+        # Capture the actual visible source size before unmaximizing.
+        # A maximized source must not become the size of the giant virtual desktop.
         self.original = gui.GetWindowPlacement(self.h)
         try:
-            maximized = self.original[1] == 3 or (self.original[1] == 2 and self.original[0] & 2)
+            if gui.IsIconic(self.h):
+                if self.image is None:
+                    raise ValueError("No valid source frame before parking")
+                desired = (self.image.width(),self.image.height())
+            else:
+                desired = bounds(self.h)[2:]
+            existing=[]
+            for source in others:
+                x,y,w,h=bounds(source.h)
+                existing.append((x,y,x+w,y+h))
+            targets=park_layout(work,existing,desired)
+            target=targets[-1]
             if self.original[1] != 1:
-                gui.ShowWindow(self.h, 4)
-            x, y, r, b = gui.GetWindowRect(self.h)
-            left, top, right, bottom = work
-            w, h = (right-left, bottom-top) if maximized else (min(r-x, right-left), min(b-y, bottom-top))
-            gui.SetWindowPos(self.h, 0, left+(right-left-w)//2, top+(bottom-top-h)//2,
-                             w, h, 0x214)
-            x, y, r, b = gui.GetWindowRect(self.h)
-            if not maximized and (x < left or y < top or r > right or b > bottom):
-                gui.SetWindowPos(self.h, 0, left, top, w, h, 0x214)
-            x, y, width, height = bounds(self.h)
-            if x < left or y < top or x+width > right or y+height > bottom:
-                raise ValueError('原窗口无法完整移入虚拟屏')
-            self.rescale = True
+                gui.ShowWindow(self.h,4)
+            # Account for invisible non-client borders on a restored window.
+            # Check the resulting visible bounds, not the requested outer rectangle.
+            for _ in range(3):
+                x,y,r,b=gui.GetWindowRect(self.h)
+                bx,by,bw,bh=bounds(self.h)
+                tx,ty,tr,tb=target
+                outer=(tx+x-bx,ty+y-by,tr-tx+(r-x)-bw,tb-ty+(b-y)-bh)
+                gui.SetWindowPos(self.h,0,*outer,0x214)
+                ox,oy,ow,oh=bounds(self.h)
+                actual=(ox,oy,ox+ow,oy+oh)
+                if (ow,oh)==desired and valid_layout(existing+[actual],work):
+                    break
+            else:
+                raise ValueError("无法在虚拟屏保持原窗口尺寸")
+            _PARKED.add(self)
+            self.park_retry_at=0
+            self.rescale=True
+            if hasattr(self,'trace'):
+                self.trace.event("source_parked")
+                self.trace.event("single_screen_layout",window_count=len(others)+1,
+                                 preserved_size=True,sizes=[[q[2]-q[0],q[3]-q[1]] for q in existing+[actual]])
             return True
-        except Exception:
-            self.bring_back()
+        except Exception as exc:
+            if hasattr(self,'trace'):self.trace.event("source_park_failed",error_type=type(exc).__name__)
+            # No existing source was moved. Restore this new source; retry slowly.
+            try:self.bring_back()
+            finally:self.park_retry_at=time.monotonic()+30
             raise
 
     def bring_back(self):
@@ -256,8 +311,11 @@ class Source:
             gui.SetWindowPlacement(self.h, tuple(placement))
             self.original = None
             self.rescale = True
+            if hasattr(self,'trace'):self.trace.event("source_restored")
+        _PARKED.discard(self)
 
     def stop(self):
+        if hasattr(self,'trace'):self.trace.event("source_closed")
         with self.lock:
             self.ended = True
             self.generation += 1
@@ -286,10 +344,11 @@ class Source:
         cropped = any(v.crop and v.isVisible() and not v.isMinimized() for v in self.views)
         # The source must be absent from the foreground for a full delay.
         # A foreground original or owned dialog is never relocated.
+        DIAG.heartbeat("source:"+str(self.h)+":window_position")
         ready = bool(virtual_work()) if keep and cropped else False
         if self.auto_park.due(now, enabled=keep, cropped=cropped,
                               focused=self.source_focused(), parked=bool(self.original),
-                              ready=ready) and now >= self.restore_at:
+                              ready=ready) and now >= max(self.restore_at, getattr(self,"park_retry_at",0)):
             self.restore_at = now + 5
             try:
                 if not self.source_focused() and self.park():
@@ -310,6 +369,8 @@ class Source:
             broken = self.capture_broken
             reconnecting = self.reconnecting
             control = self.control
+            captured_seq = self.trace.captured if hasattr(self,'trace') else 0
+        DIAG.heartbeat("source:"+str(self.h)+":capture_status")
         if control is not None and not reconnecting:
             try:
                 broken = broken or control.is_finished()
@@ -320,6 +381,7 @@ class Source:
                 broken or (frame is None and now-arrived > CONFIG["stale_seconds"])):
             self.reconnect('session closed' if broken else 'first frame timeout')
             frame = None
+        DIAG.heartbeat("source:"+str(self.h)+":present_frame")
         if not minimized and frame is not None and frame is not self.image:
             if self.rescale and self.image is not None and frame.size() != self.image.size():
                 sx = frame.width()/self.image.width()
@@ -331,6 +393,7 @@ class Source:
             if self.rescale and bounds(self.h)[2:] == (frame.width(), frame.height()):
                 self.rescale = False
             self.image, self.last = frame, now
+            if hasattr(self,'trace'):self.trace.present(captured_seq,now)
             for v in self.views:
                 v.update()
         self.paused = (minimized or self.reconnecting or broken or self.capture_broken
@@ -352,11 +415,39 @@ class Source:
             status = '画面暂无变化'
         else:
             status = ''
+        if hasattr(self,'trace'):
+            self.diagnostic_snapshot(keep,now=now,minimized=minimized,visible=visible,broken=bool(broken or self.capture_broken))
         for v in self.views:
             v.sync_return_state()
             title = '拖选区域 · Esc 取消' if not v.crop else (
                 '镜像 · 可点击' if v.interactive else '镜像 · 右键菜单')
             v.setWindowTitle(title + (' | '+status if status else ''))
+
+    def diagnostic_snapshot(self,keep,force=False,now=None,minimized=None,visible=None,broken=None):
+        if not hasattr(self,'trace'):return
+        try:
+            now=time.monotonic() if now is None else now
+            minimized=gui.IsIconic(self.h) if minimized is None else minimized
+            visible=any(v.isVisible() and not v.isMinimized() for v in self.views) if visible is None else visible
+            broken=self.capture_broken if broken is None else broken
+            views=[]
+            for v in self.views:
+                views.append({'visible':bool(v.isVisible() and not v.isMinimized()),
+                    'cropped':bool(v.crop),'interactive':bool(v.interactive),
+                    'painted_seq':int(getattr(v,'diag_painted_seq',0)),
+                    'paint_age_s':round(max(0,now-getattr(v,'diag_paint_at',now)),2)})
+            state={'generation':self.generation,'minimized':bool(minimized),
+                'source_visible':bool(gui.IsWindowVisible(self.h)),
+                'preview_visible':bool(visible),'parked':bool(self.original),
+                'auto_park':bool(keep),'broken':bool(broken),'reconnecting':bool(self.reconnecting),
+                'paused':bool(self.paused),'rescale':bool(self.rescale),'control_present':self.control is not None}
+            if not minimized and (force or self.rescale or now-self.trace.last_snapshot>=10):
+                try:self.trace.source_size=list(bounds(self.h)[2:])
+                except Exception:pass
+            self.trace.observe(now,state,views,force=force)
+        except Exception as exc:
+            self.trace.event('snapshot_error',error_type=type(exc).__name__)
+
 
 
 class MorphReturnButton(QAbstractButton):
@@ -554,6 +645,8 @@ class View(QWidget):
         self.interactive = False
         self.crop = self.start = None
         self.target = QRectF()
+        self.diag_painted_seq=0
+        self.diag_paint_at=time.monotonic()
         self._toolbar_inset = False
         self.return_button = MorphReturnButton(self, self.position_toolbar)
         self.return_button.clicked.connect(self.toggle_source)
@@ -674,6 +767,9 @@ class View(QWidget):
         self.target = QRectF((content.width()-w)/2, (content.height()-h)/2, w, h)
         p.setRenderHint(QPainter.SmoothPixmapTransform)
         p.drawImage(self.target, image, r)
+        if isinstance(getattr(self.source,'trace',None),CaptureTrace):
+            self.diag_painted_seq=self.source.trace.presented_seq
+            self.diag_paint_at=time.monotonic()
         if self.start is not None:
             box = QRectF(self.start, self.end).normalized().intersected(self.target)
             p.fillRect(box, QColor(43, 170, 244, 60))
@@ -691,10 +787,14 @@ class View(QWidget):
                 raise ValueError('原窗已最小化、捕获断开或尚无画面，请右键重新连接')
             with s.lock:
                 before = s.arrived
+                seq = s.trace.captured if isinstance(getattr(s,'trace',None),CaptureTrace) else None
+            issued = time.monotonic()
             send_mouse(s.h, s.image, self.map_point(e.position()), delta)
             s.sent_at = time.monotonic()
             s.sent_frame = before
+            if isinstance(getattr(s,'trace',None),CaptureTrace):s.trace.input_sent('wheel' if delta else 'click',issued,seq=seq)
         except Exception as exc:
+            if isinstance(getattr(s,'trace',None),CaptureTrace):s.trace.event("input_dispatch_failed",error_type=type(exc).__name__,paused=bool(s.paused))
             self.host.notify(str(exc))
 
     def mousePressEvent(self, e):
@@ -704,6 +804,8 @@ class View(QWidget):
             self.start = self.end = e.position()
         elif self.interactive:
             self.forward(e)
+        elif isinstance(getattr(self.source,'trace',None),CaptureTrace):
+            self.source.trace.event("input_ignored_interaction_disabled")
 
     def wheelEvent(self, e):
         if self.interactive and self.target.contains(e.position()) and e.angleDelta().y():
@@ -754,6 +856,7 @@ class View(QWidget):
             a.triggered.connect(lambda on: setattr(self, 'interactive', on))
         menu.addAction('回到原窗口', self.return_to_source)
         menu.addAction('关闭此区域', self.close)
+        menu.addAction('标记画面卡住（记录诊断）', lambda: self.host.mark_diagnostics(self.source))
         menu.exec(e.globalPos())
         menu.deleteLater()
 
@@ -822,6 +925,7 @@ class Host(QWidget):
     def __init__(self):
         super().__init__()
         self.sources = {}
+        DIAG.start()
         self._settings_open = False
         self.hotkeys = HotkeyRegistration(
             lambda ident,mods,key: bool(user.RegisterHotKey(wt.HWND(int(self.winId())),ident,mods,key)),
@@ -834,6 +938,8 @@ class Host(QWidget):
         self.keep.setCheckable(True)
         self.keep.triggered.connect(self.set_auto_mode)
         menu.addAction('设置：移屏方式、等待时间、快捷键', self.open_settings)
+        menu.addAction('标记卡顿（记录当前诊断）', lambda: self.mark_diagnostics())
+        menu.addAction('打开诊断日志目录', self.open_diagnostics)
         self.update_settings_ui()
         toggle = menu.addAction('虚拟副屏', self.toggle_display)
         menu.aboutToShow.connect(lambda: toggle.setText('断开虚拟副屏' if virtual_work() else '连接虚拟副屏'))
@@ -846,6 +952,18 @@ class Host(QWidget):
         self.timer.timeout.connect(self.tick)
         self.timer.start(100)
         QApplication.instance().aboutToQuit.connect(self.shutdown)
+
+    def open_diagnostics(self):
+        try:
+            DIAG.directory.mkdir(parents=True,exist_ok=True)
+            os.startfile(str(DIAG.directory))
+        except OSError as exc:self.notify(str(exc))
+
+    def mark_diagnostics(self,source=None):
+        DIAG.emit("user_reported_stall",source=(source.h if source is not None else None))
+        for item in ([source] if source is not None else list(self.sources.values())):
+            item.diagnostic_snapshot(self.keep.isChecked(),force=True)
+        self.notify('已记录卡顿诊断，请保留该日志。')
 
     def update_settings_ui(self):
         label=hotkey_label(CONFIG['hotkey'])
@@ -950,13 +1068,18 @@ class Host(QWidget):
         return super().nativeEvent(kind, message)
 
     def tick(self):
+        DIAG.heartbeat("ui_tick_start")
         for s in list(self.sources.values()):
             try:
+                DIAG.heartbeat("source_tick:"+str(s.h))
                 s.tick(self.keep.isChecked())
             except Exception as exc:
+                DIAG.emit("source_tick_exception",source=s.h,error_type=type(exc).__name__)
                 self.notify(str(exc))
                 for v in list(s.views):
                     v.close()
+
+        DIAG.heartbeat("ui_tick_complete")
 
     def shutdown(self):
         self.timer.stop()
@@ -965,6 +1088,7 @@ class Host(QWidget):
             for v in list(s.views):
                 v.close()
         self.tray.hide()
+        DIAG.close()
 
 
 if __name__ == '__main__':
@@ -990,11 +1114,25 @@ if __name__ == '__main__':
                 assert settings_probe.delay.minimum()==0.5 and settings_probe.delay.maximum()==300
                 assert parse_hotkey_text('Ctrl+Alt+J')['key']=='J'
                 settings_probe.close()
+                from tempfile import TemporaryDirectory
+                with TemporaryDirectory() as td:
+                    log=DiagnosticLog(td);log.start()
+                    log.emit("self_test",ok=True);log.close()
+                    rows=[json.loads(line) for line in log.path.read_text(encoding='utf-8').splitlines()]
+                    assert any(row.get("event")=="self_test" and row.get("ok") for row in rows)
+                    assert any(row.get("event")=="app_start" and row.get("app_version")=="1.4.2" for row in rows)
+                from parking_layout import park_layout
+                test_work=(0,0,7680,4272); test_rects=[]
+                for _ in range(9):test_rects=park_layout(test_work,test_rects,(2560,1392))
+                assert valid_layout(test_rects,test_work)
+                try:display_status=display_profile.status()
+                except Exception as exc:display_status={"available":False,"error_type":type(exc).__name__}
                 result={'ok':True,'frozen':bool(getattr(sys,'frozen',False)),
+                        'diagnostics':True,'size_preserving_canvas':True,
                         'settings_dialog':True,'delay_range':[0.5,300],
                         'morph_button':{'expanded':156,'collapsed':44,'delay_ms':3000,'hover_ms':500,'animation_ms':380},
                         'qt':__import__('PySide6').__version__,'numpy':np.__version__,
-                        'display':display_profile.status()}
+                        'display':display_status}
         except Exception as e:
             result={'ok':False,'error':str(e)}
         Path(sys.argv[2]).write_text(json.dumps(result,ensure_ascii=False),encoding='utf-8')

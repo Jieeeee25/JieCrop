@@ -85,17 +85,35 @@ def get_mode(device):
     m=a.EnumDisplaySettings(device,-1)
     return int(m.PelsWidth),int(m.PelsHeight),int(m.DisplayFrequency)
 
+def canvas_candidates(device,primary_mode):
+    modes=set()
+    for i in range(512):
+        try:
+            m=a.EnumDisplaySettings(device,i)
+        except a.error:
+            break
+        modes.add((m.PelsWidth,m.PelsHeight))
+    preferred=[(7680,4320),(5120,2880),(5120,1440),primary_mode[:2]]
+    # Preserve a usable existing display even on GPUs rejecting 8K.
+    try:preferred.append(get_mode(device)[:2])
+    except a.error:pass
+    return list(dict.fromkeys(q for q in preferred if q in modes)) or [primary_mode[:2]]
+
+def canvas_mode(device,primary_mode):
+    return canvas_candidates(device,primary_mode)[0]
+
 def status():
     p=primary_device();v=virt_name()
     pm=get_mode(p);vm=get_mode(v)
     ps,_=read_scale(p);vs,_=read_scale(v)
     return {'primary':p,'virtual':v,'primary_resolution':pm[:2],
             'virtual_resolution':vm[:2],'primary_scale':ps,'virtual_scale':vs,
-            'matched':pm[:2]==vm[:2] and ps==vs}
+            'matched':vm[:2] in canvas_candidates(v,pm) and ps==vs,
+            'preferred_resolution':canvas_mode(v,pm)}
 
 def match_virtual(enable=False):
     p=primary_device();v=virt_name()
-    width,height,rate=get_mode(p)
+    pm=get_mode(p)
     # Only extend the exact VDD adapter. Never change topology via /extend on
     # all displays. The installed driver may retain its last attached mode.
     active={a.GetMonitorInfo(h)['Device'] for h,_,_ in a.EnumDisplayMonitors()}
@@ -106,12 +124,17 @@ def match_virtual(enable=False):
             if v in {a.GetMonitorInfo(h)['Device'] for h,_,_ in a.EnumDisplayMonitors()}:break
             time.sleep(.1)
         else:raise RuntimeError('请在 Windows 显示设置中扩展虚拟副屏')
-    if get_mode(v)[:2]!=(width,height):
-        # Test the exact resolution first; do not use a different size silently.
+    selected=None
+    for width,height in canvas_candidates(v,pm):
+        if get_mode(v)[:2]==(width,height):
+            selected=(width,height);break
         m=a.EnumDisplaySettings(v,-1)
         m.PelsWidth=width;m.PelsHeight=height;m.DisplayFrequency=60;m.Fields=0x580000
-        if a.ChangeDisplaySettingsEx(v,m,2)!=0:raise RuntimeError(f'虚拟驱动不支持 {width}×{height}；请检查虚拟驱动分辨率配置')
-        if a.ChangeDisplaySettingsEx(v,m,0)!=0:raise RuntimeError('虚拟副屏分辨率调整失败')
+        if a.ChangeDisplaySettingsEx(v,m,2)!=0:continue
+        if a.ChangeDisplaySettingsEx(v,m,0)!=0:continue
+        if get_mode(v)[:2]==(width,height):
+            selected=(width,height);break
+    if selected is None:raise RuntimeError('No supported virtual canvas mode')
     desired,_=read_scale(p)
     current,packet=read_scale(v)
     if current!=desired:
@@ -123,6 +146,6 @@ def match_virtual(enable=False):
         if e:raise OSError(e,'自动调整虚拟副屏缩放失败，请在 Windows 显示设置中手动匹配')
     for _ in range(20):
         result=status()
-        if result['matched']:return result
+        if result['matched'] and result['virtual_resolution']==selected:return result
         time.sleep(.15)
     raise RuntimeError(f'未能核实分辨率及缩放完全一致：{result}')
