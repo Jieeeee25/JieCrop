@@ -11,31 +11,12 @@ import display_profile
 
 sys.path.insert(0, str(Path(__file__).parent / 'wgc-diagnostic' / 'lib'))
 user = c.windll.user32
+from mirror_settings import (load_settings, save_settings, normalize_settings,
+                             normalize_hotkey, parse_hotkey_text, hotkey_label,
+                             HotkeyRegistration)
 APP_ROOT = Path(sys.executable).parent if getattr(sys, 'frozen', False) else Path(__file__).parent
-DEFAULTS = {"hotkey":{"modifiers":["Ctrl","Alt"],"key":"J"}, "auto_park":True, "auto_park_delay_seconds":5,
-            "capture_interval_ms":100,"stale_seconds":15,"retry_interval_seconds":45,
-            "initial_view_width":850,"initial_view_height":520}
-def load_settings():
-    out=dict(DEFAULTS)
-    try:
-        cfg=json.loads((APP_ROOT/"settings.json").read_text(encoding="utf-8"))
-        h=cfg.get("hotkey", DEFAULTS["hotkey"])
-        names={"Win":8,"Ctrl":2,"Shift":4,"Alt":1}
-        mods=h["modifiers"]; key=h["key"].upper()
-        if not mods or len(set(mods))!=len(mods) or any(x not in names for x in mods) or len(key)!=1 or not key.isascii() or not key.isalnum():
-            raise ValueError("invalid hotkey")
-        out["hotkey"]={"modifiers":mods,"key":key};out["auto_park"]=cfg.get("auto_park",True) is True
-        for name,lo,hi in [("auto_park_delay_seconds",1,60),("capture_interval_ms",50,1000),("stale_seconds",10,120),("retry_interval_seconds",30,300),("initial_view_width",300,1600),("initial_view_height",200,1000)]:
-            out[name]=max(lo,min(hi,int(cfg.get(name,DEFAULTS[name]))))
-    except FileNotFoundError:
-        pass
-    except Exception:
-        out=dict(DEFAULTS)
-    return out
-CONFIG=load_settings()
-HOTKEY_LABEL="+".join(CONFIG["hotkey"]["modifiers"]+[CONFIG["hotkey"]["key"]])
-HOTKEY_MODS=sum({"Win":8,"Ctrl":2,"Shift":4,"Alt":1}[m] for m in CONFIG["hotkey"]["modifiers"])|0x4000
-HOTKEY_KEY=ord(CONFIG["hotkey"]["key"])
+SETTINGS_PATH = APP_ROOT/'settings.json'
+CONFIG = load_settings(SETTINGS_PATH)
 try:
     import numpy as np
     import win32gui as gui
@@ -43,8 +24,8 @@ try:
     import win32process
     from windows_capture import WindowsCapture
     from PySide6.QtCore import Qt, QTimer, QRectF, QPoint, QPointF, QEvent, QVariantAnimation, QEasingCurve, QAbstractAnimation
-    from PySide6.QtGui import QImage, QPainter, QColor, QPen, QPainterPath, QLinearGradient, QFont
-    from PySide6.QtWidgets import QApplication, QWidget, QMenu, QSystemTrayIcon, QStyle, QMessageBox, QAbstractButton
+    from PySide6.QtGui import QImage, QPainter, QColor, QPen, QPainterPath, QLinearGradient, QFont, QKeySequence
+    from PySide6.QtWidgets import QApplication, QWidget, QMenu, QSystemTrayIcon, QStyle, QMessageBox, QAbstractButton, QDialog, QVBoxLayout, QFormLayout, QComboBox, QDoubleSpinBox, QKeySequenceEdit, QDialogButtonBox, QLabel
 except Exception as exc:
     user.MessageBoxW(None, str(exc), 'Jie 多区镜像', 16)
     raise
@@ -794,21 +775,70 @@ class View(QWidget):
         e.accept()
 
 
+class SettingsDialog(QDialog):
+    def __init__(self, host):
+        super().__init__(None, Qt.Dialog | Qt.WindowStaysOnTopHint)
+        self.host = host
+        self.setWindowTitle('JieCrop 设置')
+        self.setMinimumWidth(390)
+        layout = QVBoxLayout(self)
+        title = QLabel('镜像裁剪器设置')
+        font=title.font();font.setPointSize(15);font.setBold(True);title.setFont(font)
+        layout.addWidget(title)
+        form = QFormLayout();form.setSpacing(12);layout.addLayout(form)
+        self.mode=QComboBox()
+        self.mode.addItem('自动移屏（离开原窗口后自动移出）', True)
+        self.mode.addItem('手动移屏（仅点击双向按钮）', False)
+        self.mode.setCurrentIndex(0 if CONFIG['auto_park'] else 1)
+        form.addRow('移屏方式',self.mode)
+        self.delay=QDoubleSpinBox();self.delay.setRange(0.5,300)
+        self.delay.setDecimals(1);self.delay.setSingleStep(0.5);self.delay.setSuffix(' 秒')
+        self.delay.setValue(CONFIG['auto_park_delay_seconds'])
+        self.delay.setEnabled(CONFIG['auto_park'])
+        self.mode.currentIndexChanged.connect(lambda _index:self.delay.setEnabled(bool(self.mode.currentData())))
+        form.addRow('自动移屏等待',self.delay)
+        self.shortcut=QKeySequenceEdit(QKeySequence(hotkey_label(CONFIG['hotkey'],qt=True)))
+        if hasattr(self.shortcut,'setMaximumSequenceLength'):self.shortcut.setMaximumSequenceLength(1)
+        form.addRow('框选快捷键',self.shortcut)
+        hint=QLabel('点击快捷键输入框，按下想用的新组合。保存后立即生效。手动模式不会自动移窗；原窗口仍可通过双向按钮移出或返回。')
+        hint.setWordWrap(True);hint.setStyleSheet('color: #687888;');layout.addWidget(hint)
+        buttons=QDialogButtonBox(QDialogButtonBox.Save | QDialogButtonBox.Cancel)
+        buttons.button(QDialogButtonBox.Save).setText('保存并应用')
+        buttons.button(QDialogButtonBox.Cancel).setText('取消')
+        buttons.accepted.connect(self.submit);buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def submit(self):
+        try:
+            hotkey=parse_hotkey_text(self.shortcut.keySequence().toString(QKeySequence.PortableText))
+            self.host.apply_settings({**CONFIG,'auto_park':bool(self.mode.currentData()),
+                                      'auto_park_delay_seconds':self.delay.value(),'hotkey':hotkey})
+        except (ValueError,OSError) as exc:
+            QMessageBox.warning(self,'无法保存设置',str(exc));return
+        self.accept()
+
+
 class Host(QWidget):
     def __init__(self):
         super().__init__()
         self.sources = {}
+        self._settings_open = False
+        self.hotkeys = HotkeyRegistration(
+            lambda ident,mods,key: bool(user.RegisterHotKey(wt.HWND(int(self.winId())),ident,mods,key)),
+            lambda ident: user.UnregisterHotKey(wt.HWND(int(self.winId())),ident))
         self.tray = QSystemTrayIcon(self.style().standardIcon(QStyle.SP_ComputerIcon), self)
-        self.tray.setToolTip('Jie 多区镜像 · '+HOTKEY_LABEL)
         menu = QMenu(self)
-        menu.addAction(HOTKEY_LABEL+'  框选当前窗口').setEnabled(False)
-        self.keep = menu.addAction(f'离开原窗口 {CONFIG["auto_park_delay_seconds"]} 秒后自动移至虚拟屏')
+        self.hotkey_action=menu.addAction('')
+        self.hotkey_action.setEnabled(False)
+        self.keep=menu.addAction('')
         self.keep.setCheckable(True)
-        self.keep.setChecked(CONFIG["auto_park"])
+        self.keep.triggered.connect(self.set_auto_mode)
+        menu.addAction('设置：移屏方式、等待时间、快捷键', self.open_settings)
+        self.update_settings_ui()
         toggle = menu.addAction('虚拟副屏', self.toggle_display)
         menu.aboutToShow.connect(lambda: toggle.setText('断开虚拟副屏' if virtual_work() else '连接虚拟副屏'))
         menu.addAction('匹配虚拟副屏与主屏', self.match_display)
-        menu.addAction('打开个性化配置', lambda: os.startfile(str(APP_ROOT/'settings.json')))
+        menu.addAction('打开 settings.json（高级配置）', lambda: os.startfile(str(SETTINGS_PATH)))
         menu.addAction('退出多区镜像', QApplication.quit)
         self.tray.setContextMenu(menu)
         self.tray.show()
@@ -816,6 +846,44 @@ class Host(QWidget):
         self.timer.timeout.connect(self.tick)
         self.timer.start(100)
         QApplication.instance().aboutToQuit.connect(self.shutdown)
+
+    def update_settings_ui(self):
+        label=hotkey_label(CONFIG['hotkey'])
+        self.tray.setToolTip('JieCrop 镜像裁剪器 · '+label)
+        self.hotkey_action.setText(label+'  框选当前窗口')
+        self.keep.setText(f"自动移屏（{CONFIG['auto_park_delay_seconds']:g} 秒；取消勾选为手动）")
+        self.keep.setChecked(CONFIG['auto_park'])
+
+    def open_settings(self):
+        if self._settings_open:return
+        self._settings_open=True
+        try:SettingsDialog(self).exec()
+        finally:self._settings_open=False
+
+    def apply_settings(self, proposed):
+        # Validate explicitly; a bad hotkey is never silently substituted.
+        proposed=dict(proposed)
+        proposed['hotkey']=normalize_hotkey(proposed['hotkey'])
+        candidate=normalize_settings(proposed)
+        token=self.hotkeys.prepare(candidate['hotkey'])
+        try:save_settings(SETTINGS_PATH,candidate)
+        except BaseException:
+            self.hotkeys.rollback(token)
+            raise
+        self.hotkeys.commit(token)
+        changed=(CONFIG['auto_park']!=candidate['auto_park'] or
+                 CONFIG['auto_park_delay_seconds']!=candidate['auto_park_delay_seconds'])
+        CONFIG.clear();CONFIG.update(candidate)
+        if changed:
+            for source in self.sources.values():
+                source.auto_park.seconds=CONFIG['auto_park_delay_seconds']
+                source.auto_park.reset()
+        self.update_settings_ui()
+
+    def set_auto_mode(self, checked):
+        try:self.apply_settings({**CONFIG,'auto_park':bool(checked)})
+        except (ValueError,OSError) as exc:
+            self.update_settings_ui();self.notify(str(exc))
 
     def notify(self, text):
         self.tray.showMessage('Jie 多区镜像', text)
@@ -872,6 +940,8 @@ class Host(QWidget):
     def nativeEvent(self, kind, message):
         msg = wt.MSG.from_address(int(message))
         if msg.message == 0x312:
+            if msg.wParam != self.hotkeys.current_id or self._settings_open:
+                return True, 0
             try:
                 self.select()
             except Exception as exc:
@@ -890,7 +960,7 @@ class Host(QWidget):
 
     def shutdown(self):
         self.timer.stop()
-        user.UnregisterHotKey(wt.HWND(int(self.winId())), 1)
+        self.hotkeys.close()
         for s in list(self.sources.values()):
             for v in list(s.views):
                 v.close()
@@ -915,7 +985,13 @@ if __name__ == '__main__':
                 assert probe.DELAY_MS==3000 and probe.HOVER_DELAY_MS==500 and probe.ANIMATION_MS==380
                 assert AutoParkDelay(5).seconds==5
                 probe.close()
+                settings_probe=SettingsDialog(None)
+                assert settings_probe.mode.count()==2
+                assert settings_probe.delay.minimum()==0.5 and settings_probe.delay.maximum()==300
+                assert parse_hotkey_text('Ctrl+Alt+J')['key']=='J'
+                settings_probe.close()
                 result={'ok':True,'frozen':bool(getattr(sys,'frozen',False)),
+                        'settings_dialog':True,'delay_range':[0.5,300],
                         'morph_button':{'expanded':156,'collapsed':44,'delay_ms':3000,'hover_ms':500,'animation_ms':380},
                         'qt':__import__('PySide6').__version__,'numpy':np.__version__,
                         'display':display_profile.status()}
@@ -926,8 +1002,12 @@ if __name__ == '__main__':
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
     host = Host()
-    if not user.RegisterHotKey(wt.HWND(int(host.winId())), 1, HOTKEY_MODS, HOTKEY_KEY):
-        QMessageBox.information(None, 'Jie 多区镜像', '多区镜像已启动，或 '+HOTKEY_LABEL+' 被占用。')
+    try:
+        host.hotkeys.commit(host.hotkeys.prepare(CONFIG['hotkey']))
+        if not SETTINGS_PATH.exists():save_settings(SETTINGS_PATH,CONFIG)
+    except (ValueError,OSError) as exc:
+        QMessageBox.information(None,'JieCrop 镜像裁剪器',str(exc))
+        host.shutdown()
         sys.exit(1)
-    host.notify('点击原窗口，按 '+HOTKEY_LABEL+' 拖选。右键镜像可再选一区。')
+    host.notify('点击原窗口，按 '+hotkey_label(CONFIG['hotkey'])+' 框选；右键托盘可修改设置')
     sys.exit(app.exec())
