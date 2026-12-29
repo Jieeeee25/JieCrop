@@ -17,7 +17,7 @@ def leave(b):app.sendEvent(b,QEvent(QEvent.Leave))
 class MorphTests(unittest.TestCase):
     def make_view(self,w=480,h=300):
         host=Mock();host.sources={}
-        s=Mock();s.views=set();s.h=123
+        s=Mock();s.views=set();s.h=123;s.original=(1,);s.valid.return_value=True
         s.image=m.QImage(800,500,m.QImage.Format_RGB32);s.image.fill(0xff243349)
         v=m.View(host,s);v.resize(500,320);v.move(80,100);QTest.qWait(40)
         self.assertFalse(v.return_button.isVisible())
@@ -29,7 +29,7 @@ class MorphTests(unittest.TestCase):
         v,host,s=self.make_view()
         try:
             b=v.return_button
-            self.assertEqual(b.DELAY_MS,3000);self.assertEqual(b.ANIMATION_MS,380)
+            self.assertEqual(b.DELAY_MS,3000);self.assertEqual(b.HOVER_DELAY_MS,500);self.assertEqual(b.ANIMATION_MS,380)
             self.assertTrue(b.isVisible());self.assertEqual(b.width(),156)
             right=b.geometry().right()
             self.assertEqual(b.height(),44)
@@ -44,10 +44,10 @@ class MorphTests(unittest.TestCase):
             leave(b);QTest.qWait(450);self.assertEqual(b.width(),44)
             self.assertEqual(b.geometry().right(),right)
             if os.getenv('JIECROP_PREVIEW_DIR'):b.grab().save(str(Path(os.environ['JIECROP_PREVIEW_DIR'])/'collapsed.png'))
-            enter(b);QTest.qWait(500);leave(b);self.assertFalse(b.expand_timer.isActive())
+            enter(b);QTest.qWait(200);leave(b);self.assertFalse(b.expand_timer.isActive())
             QTest.qWait(100);self.assertEqual(b.width(),44)
-            enter(b);QTest.qWait(2800);self.assertEqual(b.width(),44)
-            QTest.qWait(650);self.assertEqual(b.width(),156)
+            enter(b);QTest.qWait(390);self.assertEqual(b.width(),44)
+            QTest.qWait(560);self.assertEqual(b.width(),156)
             self.assertEqual(b.geometry().right(),right)
             self.assertEqual(b.height(),44)
             leave(b);QTest.qWait(2800);self.assertEqual(b.width(),156)
@@ -80,6 +80,24 @@ class MorphTests(unittest.TestCase):
             self.assertTrue(avail.contains(b.geometry()))
             self.assertLessEqual(v.target.bottom(),v.height()-v.TOOLBAR_HEIGHT+1)
             self.assertGreaterEqual(v.mapFromGlobal(b.geometry().topLeft()).y(),v.height()-v.TOOLBAR_HEIGHT)
+        finally:v.close();QTest.qWait(30)
+    def test_bidirectional_button_uses_actual_parked_state(self):
+        v,host,s=self.make_view()
+        try:
+            b=v.return_button
+            self.assertEqual(b.text(),'返回原窗口')
+            host.focus.side_effect=lambda source:setattr(source,'original',None)
+            QTest.mouseClick(b,m.Qt.LeftButton);host.focus.assert_called_once_with(s)
+            self.assertIsNone(s.original);self.assertEqual(b.text(),'移至虚拟屏')
+            if os.getenv('JIECROP_PREVIEW_DIR'):b.grab().save(str(Path(os.environ['JIECROP_PREVIEW_DIR'])/'move-to-virtual.png'))
+            s.park.side_effect=lambda:(setattr(s,'original',(1,)) or True)
+            with patch.object(m,'virtual_work',return_value=(0,0,1000,1000)):
+                QTest.mouseClick(b,m.Qt.LeftButton)
+            s.park.assert_called_once_with()
+            self.assertTrue(s.original);self.assertEqual(b.text(),'返回原窗口')
+            # Timer-driven parking and return also update the visible state.
+            s.original=None;v.sync_return_state();self.assertEqual(b.text(),'移至虚拟屏')
+            s.original=(1,);v.sync_return_state();self.assertEqual(b.text(),'返回原窗口')
         finally:v.close();QTest.qWait(30)
     def test_focus_restores_and_activates(self):
         host=Mock();s=Mock();s.h=999;s.valid.return_value=True;calls=[]

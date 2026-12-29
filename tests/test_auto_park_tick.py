@@ -10,6 +10,7 @@ class Preview:
     def isVisible(self): return True
     def isMinimized(self): return False
     def setWindowTitle(self,title): pass
+    def sync_return_state(self): pass
 
 class TickIntegration(unittest.TestCase):
     def test_actual_tick_only_parks_after_continuous_inactivity(self):

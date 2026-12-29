@@ -372,6 +372,7 @@ class Source:
         else:
             status = ''
         for v in self.views:
+            v.sync_return_state()
             title = '拖选区域 · Esc 取消' if not v.crop else (
                 '镜像 · 可点击' if v.interactive else '镜像 · 右键菜单')
             v.setWindowTitle(title + (' | '+status if status else ''))
@@ -382,6 +383,7 @@ class MorphReturnButton(QAbstractButton):
     HEIGHT = 44
     EXPANDED_WIDTH = 156
     DELAY_MS = 3000
+    HOVER_DELAY_MS = 500
     ANIMATION_MS = 380
 
     def __init__(self, parent, anchor):
@@ -390,9 +392,10 @@ class MorphReturnButton(QAbstractButton):
         self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
-        self.setText('返回原窗口')
-        self.setToolTip('返回原窗口并激活（从虚拟屏恢复）')
-        self.setAccessibleName('返回原窗口')
+        self._parked = False
+        self.setText('移至虚拟屏')
+        self.setToolTip('立即将原窗口移至虚拟屏')
+        self.setAccessibleName('移至虚拟屏')
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
         self._morph_width = self.EXPANDED_WIDTH
@@ -419,6 +422,17 @@ class MorphReturnButton(QAbstractButton):
         self.animation.finished.connect(self._animation_done)
         self.pressed.connect(self._pause_animation)
         self.released.connect(self._resume_animation)
+
+    def set_parked(self, parked):
+        parked = bool(parked)
+        if parked == self._parked:
+            return
+        self._parked = parked
+        label = '返回原窗口' if parked else '移至虚拟屏'
+        self.setText(label)
+        self.setAccessibleName(label)
+        self.setToolTip('返回原窗口并激活（从虚拟屏恢复）' if parked else '立即将原窗口移至虚拟屏')
+        self.update()
 
     def _set_width(self, value):
         self._morph_width = int(value)
@@ -454,7 +468,7 @@ class MorphReturnButton(QAbstractButton):
 
     def _animation_done(self):
         if not self._expanded and self._hovered and self.isVisible():
-            self.expand_timer.start(self.DELAY_MS)
+            self.expand_timer.start(self.HOVER_DELAY_MS)
 
     def _pause_animation(self):
         if self.animation.state() == QAbstractAnimation.Running:
@@ -492,7 +506,7 @@ class MorphReturnButton(QAbstractButton):
             if not self._initial:
                 self.collapse_timer.stop()
         elif self.animation.state() == QAbstractAnimation.Stopped:
-            self.expand_timer.start(self.DELAY_MS)
+            self.expand_timer.start(self.HOVER_DELAY_MS)
         self.update()
 
     def leaveEvent(self, event):
@@ -521,12 +535,18 @@ class MorphReturnButton(QAbstractButton):
 
         # Keep the icon permanently on the right anchor at a fixed 18px size.
         cx, cy = w-h/2, h/2
-        arrow = QPainterPath(QPointF(cx-8, cy-3))
-        arrow.lineTo(cx+2, cy-3)
-        arrow.cubicTo(cx+8, cy-3, cx+8, cy+7, cx+1, cy+7)
-        arrow.lineTo(cx-1, cy+7)
-        head = QPainterPath(QPointF(cx-3, cy-8))
-        head.lineTo(cx-8, cy-3); head.lineTo(cx-3, cy+2)
+        if self._parked:
+            arrow = QPainterPath(QPointF(cx-8, cy-3))
+            arrow.lineTo(cx+2, cy-3)
+            arrow.cubicTo(cx+8, cy-3, cx+8, cy+7, cx+1, cy+7)
+            arrow.lineTo(cx-1, cy+7)
+            head = QPainterPath(QPointF(cx-3, cy-8))
+            head.lineTo(cx-8, cy-3); head.lineTo(cx-3, cy+2)
+        else:
+            arrow = QPainterPath(QPointF(cx-8, cy))
+            arrow.lineTo(cx+8, cy)
+            head = QPainterPath(QPointF(cx+3, cy-5))
+            head.lineTo(cx+8, cy); head.lineTo(cx+3, cy+5)
         pen = QPen(QColor('#ffffff'), 2.35, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
         painter.setPen(pen); painter.setBrush(Qt.NoBrush)
         painter.drawPath(arrow); painter.drawPath(head)
@@ -540,7 +560,7 @@ class MorphReturnButton(QAbstractButton):
             font.setPixelSize(15); font.setWeight(QFont.DemiBold)
             painter.setFont(font); painter.setPen(QColor('#ffffff'))
             painter.drawText(QRectF(14, 0, self.EXPANDED_WIDTH-h-14, h),
-                             Qt.AlignVCenter | Qt.AlignLeft | Qt.TextSingleLine, '返回原窗口')
+                             Qt.AlignVCenter | Qt.AlignLeft | Qt.TextSingleLine, self.text())
             painter.restore()
 
 
@@ -555,7 +575,7 @@ class View(QWidget):
         self.target = QRectF()
         self._toolbar_inset = False
         self.return_button = MorphReturnButton(self, self.position_toolbar)
-        self.return_button.clicked.connect(self.return_to_source)
+        self.return_button.clicked.connect(self.toggle_source)
         self.return_button.hide()
         self.setMinimumSize(120, 48)
         self.resize(CONFIG["initial_view_width"], CONFIG["initial_view_height"])
@@ -566,6 +586,20 @@ class View(QWidget):
         # A real child button consumes the click, never forwards it to the crop.
         self.host.focus(self.source)
 
+    def sync_return_state(self):
+        self.return_button.set_parked(bool(self.source.original))
+
+    def toggle_source(self):
+        # Recheck the actual source state as auto-parking may have just occurred.
+        if not self.source.valid():
+            return
+        if self.source.original:
+            self.host.focus(self.source)
+        else:
+            self.park()
+        for view in list(self.source.views):
+            view.sync_return_state()
+
     def sync_toolbar(self):
         self.setMinimumSize(120, 48)
         self.position_toolbar()
@@ -574,6 +608,7 @@ class View(QWidget):
         if not hasattr(self, 'return_button'):
             return
         button = self.return_button
+        self.sync_return_state()
         if not self.crop or not self.isVisible() or self.isMinimized():
             button.hide()
             self._toolbar_inset = False
@@ -877,11 +912,11 @@ if __name__ == '__main__':
                 probe_parent=QWidget()
                 probe=MorphReturnButton(probe_parent,lambda:None)
                 assert (probe.width(),probe.height())==(156,44)
-                assert probe.DELAY_MS==3000 and probe.ANIMATION_MS==380
+                assert probe.DELAY_MS==3000 and probe.HOVER_DELAY_MS==500 and probe.ANIMATION_MS==380
                 assert AutoParkDelay(5).seconds==5
                 probe.close()
                 result={'ok':True,'frozen':bool(getattr(sys,'frozen',False)),
-                        'morph_button':{'expanded':156,'collapsed':44,'delay_ms':3000,'animation_ms':380},
+                        'morph_button':{'expanded':156,'collapsed':44,'delay_ms':3000,'hover_ms':500,'animation_ms':380},
                         'qt':__import__('PySide6').__version__,'numpy':np.__version__,
                         'display':display_profile.status()}
         except Exception as e:
