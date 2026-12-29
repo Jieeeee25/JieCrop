@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+*.log
+*.ini
+build/
+dist/
+artifacts/
+*.spec
+*.tmp
+*.pdb
+.idea/
+.vscode/
+
+build-tools/*
+!build-tools/ChineseSimplified.isl

@@ -1,0 +1,6 @@
+numpy==1.26.4
+pywin32==311
+PySide6-Essentials==6.7.2
+shiboken6==6.7.2
+windows-capture==2.0.1
+opencv-python==4.11.0.86

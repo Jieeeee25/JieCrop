@@ -1,0 +1,601 @@
+import ctypes as c
+from ctypes import wintypes as wt
+import os
+from pathlib import Path
+import sys
+import time
+import threading
+import json
+import display_profile
+
+sys.path.insert(0, str(Path(__file__).parent / 'wgc-diagnostic' / 'lib'))
+user = c.windll.user32
+APP_ROOT = Path(sys.executable).parent if getattr(sys, 'frozen', False) else Path(__file__).parent
+DEFAULTS = {"hotkey":{"modifiers":["Ctrl","Alt"],"key":"J"}, "auto_park":True,
+            "capture_interval_ms":100,"stale_seconds":15,"retry_interval_seconds":45,
+            "initial_view_width":850,"initial_view_height":520}
+def load_settings():
+    out=dict(DEFAULTS)
+    try:
+        cfg=json.loads((APP_ROOT/"settings.json").read_text(encoding="utf-8"))
+        h=cfg.get("hotkey", DEFAULTS["hotkey"])
+        names={"Win":8,"Ctrl":2,"Shift":4,"Alt":1}
+        mods=h["modifiers"]; key=h["key"].upper()
+        if not mods or len(set(mods))!=len(mods) or any(x not in names for x in mods) or len(key)!=1 or not key.isascii() or not key.isalnum():
+            raise ValueError("invalid hotkey")
+        out["hotkey"]={"modifiers":mods,"key":key};out["auto_park"]=cfg.get("auto_park",True) is True
+        for name,lo,hi in [("capture_interval_ms",50,1000),("stale_seconds",10,120),("retry_interval_seconds",30,300),("initial_view_width",300,1600),("initial_view_height",200,1000)]:
+            out[name]=max(lo,min(hi,int(cfg.get(name,DEFAULTS[name]))))
+    except FileNotFoundError:
+        pass
+    except Exception:
+        out=dict(DEFAULTS)
+    return out
+CONFIG=load_settings()
+HOTKEY_LABEL="+".join(CONFIG["hotkey"]["modifiers"]+[CONFIG["hotkey"]["key"]])
+HOTKEY_MODS=sum({"Win":8,"Ctrl":2,"Shift":4,"Alt":1}[m] for m in CONFIG["hotkey"]["modifiers"])|0x4000
+HOTKEY_KEY=ord(CONFIG["hotkey"]["key"])
+try:
+    import numpy as np
+    import win32gui as gui
+    import win32api
+    import win32process
+    from windows_capture import WindowsCapture
+    from PySide6.QtCore import Qt, QTimer, QRectF
+    from PySide6.QtGui import QImage, QPainter, QColor, QPen
+    from PySide6.QtWidgets import QApplication, QWidget, QMenu, QSystemTrayIcon, QStyle, QMessageBox
+except Exception as exc:
+    user.MessageBoxW(None, str(exc), 'Jie 多区镜像', 16)
+    raise
+
+
+def mirror_log(message):
+    try:
+        with (Path(os.environ.get('LOCALAPPDATA', str(Path.home()))) /
+              'JieCrop' / 'mirror-session.log').open('a', encoding='utf-8') as f:
+            f.write(time.strftime('%Y-%m-%d %H:%M:%S')+' '+message+'\n')
+    except Exception:
+        pass
+
+
+def pid(h):
+    return win32process.GetWindowThreadProcessId(h)[1]
+
+
+def virtual_adapter():
+    for i in range(64):
+        try:
+            adapter = win32api.EnumDisplayDevices(None, i)
+        except win32api.error:
+            break
+        if adapter.DeviceString == 'Virtual Display Driver' and adapter.DeviceID.lower() == r'root\mttvdd':
+            return adapter
+    return None
+
+
+def virtual_work():
+    adapter = virtual_adapter()
+    if not adapter:
+        return None
+    for monitor, _, _ in win32api.EnumDisplayMonitors():
+        info = win32api.GetMonitorInfo(monitor)
+        if not info['Flags'] & 1 and adapter.DeviceName == info['Device']:
+            return info['Work']
+    return None
+
+
+def switch_display():
+    adapter = virtual_adapter()
+    if not adapter or adapter.StateFlags & 4:
+        raise ValueError('未找到可切换的虚拟副屏')
+    name = adapter.DeviceName
+    mode = win32api.EnumDisplaySettings(name, -2)
+    if virtual_work():
+        mode.PelsWidth = mode.PelsHeight = 0
+        mode.Position_x = mode.Position_y = 0
+        mode.Fields = 0x180020
+    else:
+        display_profile.match_virtual(enable=True)
+        return
+    for flags in (2, 0):
+        if win32api.ChangeDisplaySettingsEx(name, mode, flags) != 0:
+            raise ValueError('切换失败，请检查 Windows 显示设置')
+
+
+def bounds(h):
+    r = wt.RECT()
+    if c.windll.dwmapi.DwmGetWindowAttribute(wt.HWND(h), 9, c.byref(r), c.sizeof(r)):
+        raise ValueError('无法读取窗口位置')
+    return r.left, r.top, r.right-r.left, r.bottom-r.top
+
+
+def send_mouse(h, image, point, delta=0):
+    # WGC includes the visible non-client frame. Reject stale geometry and title bars.
+    x, y, w, height = bounds(h)
+    if abs(w-image.width()) > 2 or abs(height-image.height()) > 2:
+        raise ValueError('画面尺寸不匹配，请在原窗口操作')
+    screen = (x+int(point.x()), y+int(point.y()))
+    while True:
+        a, b = gui.ScreenToClient(h, screen)
+        _, _, cw, ch = gui.GetClientRect(h)
+        if not (0 <= a < cw and 0 <= b < ch):
+            raise ValueError('仅支持窗口内容区')
+        child = gui.ChildWindowFromPointEx(h, (a, b), 7)
+        if not child or child == h:
+            break
+        h = child
+    if delta:
+        gui.PostMessage(h, 0x20a, (delta & 65535) << 16,
+                        (screen[0] & 65535) | ((screen[1] & 65535) << 16))
+    else:
+        pos = a | (b << 16)
+        gui.PostMessage(h, 0x200, 0, pos)
+        gui.PostMessage(h, 0x201, 1, pos)
+        gui.PostMessage(h, 0x202, 0, pos)
+
+
+class Source:
+    def __init__(self, h):
+        self.h, self.pid = h, pid(h)
+        self.views = set()
+        self.latest = self.image = None
+        self.ended = False
+        self.paused = True
+        self.restore_at = 0
+        self.original = None
+        self.rescale = False
+        self.last = time.monotonic()
+        self.sent_at = None
+        self.sent_frame = None
+        # WGC may lose its session after window/display changes without a window closing.
+        # Keep the original HWND and placement; only recycle the capture session.
+        self.lock = threading.Lock()
+        self.generation = 0
+        self.capture = self.control = None
+        self.capture_broken = False
+        self.reconnecting = False
+        self.next_retry = 0
+        self.arrived = self.last
+        self.start_capture(self.generation)
+
+    def start_capture(self, generation):
+        capture = WindowsCapture(window_hwnd=self.h, cursor_capture=False,
+                                 minimum_update_interval=CONFIG["capture_interval_ms"])
+        def on_frame(frame, control):
+            if frame.width <= 1 or frame.height <= 1:
+                return
+            data = np.ascontiguousarray(frame.frame_buffer)
+            q = QImage(data.data, frame.width, frame.height,
+                       data.strides[0], QImage.Format_RGB32).copy()
+            with self.lock:
+                if not self.ended and self.generation == generation:
+                    self.latest = q
+                    self.arrived = time.monotonic()
+                    self.capture_broken = False
+        def on_closed():
+            with self.lock:
+                if self.generation == generation and not self.ended:
+                    self.capture_broken = True
+        capture.frame_handler = on_frame
+        capture.closed_handler = on_closed
+        control = capture.start_free_threaded()
+        with self.lock:
+            discard = self.ended or self.generation != generation
+            if not discard:
+                self.capture, self.control = capture, control
+        if discard:
+            control.stop()
+        return not discard
+
+    def reconnect(self, reason='manual'):
+        if self.ended or self.reconnecting or not self.valid() or gui.IsIconic(self.h):
+            return False
+        now = time.monotonic()
+        with self.lock:
+            self.generation += 1
+            generation = self.generation
+            old = self.control
+            self.capture = self.control = None
+            self.latest = None
+            self.capture_broken = False
+            self.reconnecting = True
+            self.arrived = now
+            self.next_retry = now+CONFIG["retry_interval_seconds"]
+        self.paused = True
+        mirror_log('capture reconnect '+reason+' source='+str(self.h)+' generation='+str(generation))
+        def worker():
+            try:
+                if old is not None:
+                    old.stop()
+                if self.ended or self.generation != generation:
+                    return
+                if self.start_capture(generation):
+                    mirror_log('capture session opened generation='+str(generation))
+            except Exception as e:
+                mirror_log('capture reconnect failed: '+type(e).__name__)
+                with self.lock:
+                    if self.generation == generation:
+                        self.capture_broken = True
+            finally:
+                with self.lock:
+                    if self.generation == generation:
+                        self.reconnecting = False
+        threading.Thread(target=worker, daemon=True, name='JieMirrorReconnect').start()
+        return True
+
+    def valid(self):
+        return not self.ended and gui.IsWindow(self.h) and pid(self.h) == self.pid
+
+
+    def park(self):
+        work = virtual_work()
+        if not work or self.original or not self.valid():
+            return False
+        self.original = gui.GetWindowPlacement(self.h)
+        try:
+            maximized = self.original[1] == 3 or (self.original[1] == 2 and self.original[0] & 2)
+            if self.original[1] != 1:
+                gui.ShowWindow(self.h, 4)
+            x, y, r, b = gui.GetWindowRect(self.h)
+            left, top, right, bottom = work
+            w, h = (right-left, bottom-top) if maximized else (min(r-x, right-left), min(b-y, bottom-top))
+            gui.SetWindowPos(self.h, 0, left+(right-left-w)//2, top+(bottom-top-h)//2,
+                             w, h, 0x214)
+            x, y, r, b = gui.GetWindowRect(self.h)
+            if not maximized and (x < left or y < top or r > right or b > bottom):
+                gui.SetWindowPos(self.h, 0, left, top, w, h, 0x214)
+            x, y, width, height = bounds(self.h)
+            if x < left or y < top or x+width > right or y+height > bottom:
+                raise ValueError('原窗口无法完整移入虚拟屏')
+            self.rescale = True
+            return True
+        except Exception:
+            self.bring_back()
+            raise
+
+    def bring_back(self):
+        if self.original and gui.IsWindow(self.h) and pid(self.h) == self.pid:
+            placement = list(self.original)
+            if placement[1] == 2:
+                placement[1] = 3 if placement[0] & 2 else 4
+            if placement[1] == 3:
+                gui.SetWindowPlacement(self.h, (0, 4, placement[2], placement[3], placement[4]))
+            gui.SetWindowPlacement(self.h, tuple(placement))
+            self.original = None
+            self.rescale = True
+
+    def stop(self):
+        with self.lock:
+            self.ended = True
+            self.generation += 1
+            control = self.control
+            self.capture = self.control = None
+            self.latest = self.image = None
+        try:
+            self.bring_back()
+        finally:
+            if control is not None:
+                def stop_session():
+                    try:
+                        control.stop()
+                    except Exception as e:
+                        mirror_log('capture stop failed: '+type(e).__name__)
+                threading.Thread(target=stop_session, daemon=True, name='JieMirrorStop').start()
+
+
+    def tick(self, keep):
+        if not self.valid():
+            for v in list(self.views):
+                v.close()
+            return
+        now = time.monotonic()
+        minimized = gui.IsIconic(self.h)
+        if minimized and keep and now >= self.restore_at and gui.IsWindowVisible(self.h) and any(
+                v.crop and not v.isMinimized() for v in self.views):
+            self.restore_at = now + 2
+            if not self.park() and (self.original or not virtual_adapter()):
+                user.ShowWindowAsync(wt.HWND(self.h), 4)
+                gui.SetWindowPos(self.h, 1, 0, 0, 0, 0, 0x4213)
+        # Windows can focus a parked source when another window minimizes.
+        # Only an explicit return or cleanup should move it back.
+        # Static screens may legitimately send no frames. Reopen infrequently,
+        # only when the source and a preview are visible, not on each idle tick.
+        with self.lock:
+            frame = self.latest
+            arrived = self.arrived
+            broken = self.capture_broken
+            reconnecting = self.reconnecting
+            control = self.control
+        if control is not None and not reconnecting:
+            try:
+                broken = broken or control.is_finished()
+            except Exception:
+                broken = True
+        visible = any(v.isVisible() and not v.isMinimized() for v in self.views)
+        if visible and not minimized and not reconnecting and now >= self.next_retry and (
+                broken or (frame is None and now-arrived > CONFIG["stale_seconds"])):
+            self.reconnect('session closed' if broken else 'first frame timeout')
+            frame = None
+        if not minimized and frame is not None and frame is not self.image:
+            if self.rescale and self.image is not None and frame.size() != self.image.size():
+                sx = frame.width()/self.image.width()
+                sy = frame.height()/self.image.height()
+                for v in self.views:
+                    if v.crop:
+                        r = v.crop
+                        v.crop = QRectF(r.x()*sx, r.y()*sy, r.width()*sx, r.height()*sy)
+            if self.rescale and bounds(self.h)[2:] == (frame.width(), frame.height()):
+                self.rescale = False
+            self.image, self.last = frame, now
+            for v in self.views:
+                v.update()
+        self.paused = (minimized or self.reconnecting or broken or self.capture_broken
+                       or self.control is None or self.latest is None or self.image is None)
+        if self.sent_frame is not None and arrived > self.sent_frame:
+            self.sent_frame = self.sent_at = None
+        idle = not self.paused and now-arrived > 5
+        if minimized:
+            status = '原窗已最小化 · 暂停操作'
+        elif self.reconnecting:
+            status = '正在重连画面'
+        elif broken or self.capture_broken:
+            status = '捕获已断开 · 右键重连'
+        elif self.paused:
+            status = '等待首帧'
+        elif self.sent_at is not None and now-self.sent_at > 2:
+            status = '操作已发送 · 尚无新画面'
+        elif idle:
+            status = '画面暂无变化'
+        else:
+            status = ''
+        for v in self.views:
+            title = '拖选区域 · Esc 取消' if not v.crop else (
+                '镜像 · 可点击' if v.interactive else '镜像 · 右键菜单')
+            v.setWindowTitle(title + (' | '+status if status else ''))
+
+
+class View(QWidget):
+    def __init__(self, host, source):
+        super().__init__(None, Qt.Window | Qt.WindowStaysOnTopHint)
+        self.host, self.source = host, source
+        self.setAttribute(Qt.WA_DeleteOnClose)
+        self.interactive = False
+        self.crop = self.start = None
+        self.target = QRectF()
+        self.setMinimumSize(120, 48)
+        self.resize(CONFIG["initial_view_width"], CONFIG["initial_view_height"])
+        source.views.add(self)
+        self.show()
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.fillRect(self.rect(), QColor('#16202c'))
+        image = self.source.image
+        if image is None:
+            p.setPen(Qt.white)
+            p.drawText(self.rect(), Qt.AlignCenter, '正在等待原窗口绘制…')
+            return
+        r = self.crop or QRectF(image.rect())
+        scale = min(self.width()/r.width(), self.height()/r.height())
+        w, h = r.width()*scale, r.height()*scale
+        self.target = QRectF((self.width()-w)/2, (self.height()-h)/2, w, h)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        p.drawImage(self.target, image, r)
+        if self.start is not None:
+            box = QRectF(self.start, self.end).normalized().intersected(self.target)
+            p.fillRect(box, QColor(43, 170, 244, 60))
+            p.setPen(QPen(QColor('#49d8ff'), 2))
+            p.drawRect(box)
+
+    def map_point(self, point):
+        r = self.crop or QRectF(self.source.image.rect())
+        return r.topLeft() + (point-self.target.topLeft())*(r.width()/self.target.width())
+
+    def forward(self, e, delta=0):
+        s = self.source
+        try:
+            if not s.valid() or gui.IsIconic(s.h) or s.paused:
+                raise ValueError('原窗已最小化、捕获断开或尚无画面，请右键重新连接')
+            with s.lock:
+                before = s.arrived
+            send_mouse(s.h, s.image, self.map_point(e.position()), delta)
+            s.sent_at = time.monotonic()
+            s.sent_frame = before
+        except Exception as exc:
+            self.host.notify(str(exc))
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.LeftButton or not self.target.contains(e.position()):
+            return
+        if not self.crop:
+            self.start = self.end = e.position()
+        elif self.interactive:
+            self.forward(e)
+
+    def wheelEvent(self, e):
+        if self.interactive and self.target.contains(e.position()) and e.angleDelta().y():
+            self.forward(e, e.angleDelta().y())
+
+    def mouseMoveEvent(self, e):
+        if self.start is not None:
+            self.end = e.position()
+            self.update()
+
+    def mouseReleaseEvent(self, e):
+        if self.start is None:
+            return
+        box = QRectF(self.start, e.position()).normalized().intersected(self.target)
+        self.start = None
+        if min(box.width(), box.height()) >= 6:
+            self.crop = QRectF(self.map_point(box.topLeft()), self.map_point(box.bottomRight()))
+            k = min(1/self.devicePixelRatioF(), 900/self.crop.width(), 600/self.crop.height())
+            self.resize(round(self.crop.width()*k), round(self.crop.height()*k))
+        self.update()
+
+    def keyPressEvent(self, e):
+        if e.key() == Qt.Key_Escape and not self.crop:
+            self.close()
+
+    def contextMenuEvent(self, e):
+        menu = QMenu(self)
+        menu.addAction('同一窗口再选一区', lambda: View(self.host, self.source))
+        def reset():
+            self.interactive = False
+            self.crop = self.start = None
+            self.resize(CONFIG["initial_view_width"], CONFIG["initial_view_height"])
+            self.update()
+        menu.addAction('重新框选', reset)
+        def reconnect():
+            if not self.source.reconnect():
+                self.host.notify('原窗口已最小化、已关闭或正在重连，请稍后重试')
+        menu.addAction('重新连接画面', reconnect)
+        if self.crop:
+            if not self.source.original:
+                menu.addAction('移到虚拟副屏' if virtual_work() else '连接虚拟副屏并移入', self.park)
+            a = menu.addAction('转发左键和滚轮（试验）')
+            a.setCheckable(True)
+            a.setChecked(self.interactive)
+            a.triggered.connect(lambda on: setattr(self, 'interactive', on))
+        menu.addAction('回到原窗口', lambda: self.host.focus(self.source))
+        menu.addAction('关闭此区域', self.close)
+        menu.exec(e.globalPos())
+        menu.deleteLater()
+
+    def park(self):
+        try:
+            if not virtual_work() and virtual_adapter():
+                switch_display()
+            if not self.source.park():
+                self.host.notify('未找到已扩展的 Virtual Display Driver 副屏')
+        except Exception as exc:
+            self.host.notify(str(exc))
+
+    def closeEvent(self, e):
+        s = self.source
+        s.views.discard(self)
+        if not s.views and self.host.sources.pop(s.h, None):
+            s.stop()
+        e.accept()
+
+
+class Host(QWidget):
+    def __init__(self):
+        super().__init__()
+        self.sources = {}
+        self.tray = QSystemTrayIcon(self.style().standardIcon(QStyle.SP_ComputerIcon), self)
+        self.tray.setToolTip('Jie 多区镜像 · '+HOTKEY_LABEL)
+        menu = QMenu(self)
+        menu.addAction(HOTKEY_LABEL+'  框选当前窗口').setEnabled(False)
+        self.keep = menu.addAction('最小化时移至已连接的虚拟屏')
+        self.keep.setCheckable(True)
+        self.keep.setChecked(CONFIG["auto_park"])
+        toggle = menu.addAction('虚拟副屏', self.toggle_display)
+        menu.aboutToShow.connect(lambda: toggle.setText('断开虚拟副屏' if virtual_work() else '连接虚拟副屏'))
+        menu.addAction('匹配虚拟副屏与主屏', self.match_display)
+        menu.addAction('打开个性化配置', lambda: os.startfile(str(APP_ROOT/'settings.json')))
+        menu.addAction('退出多区镜像', QApplication.quit)
+        self.tray.setContextMenu(menu)
+        self.tray.show()
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.tick)
+        self.timer.start(100)
+        QApplication.instance().aboutToQuit.connect(self.shutdown)
+
+    def notify(self, text):
+        self.tray.showMessage('Jie 多区镜像', text)
+
+    def toggle_display(self):
+        try:
+            if virtual_work():
+                for s in self.sources.values():
+                    s.bring_back()
+            switch_display()
+        except Exception as exc:
+            self.notify(str(exc))
+
+    def match_display(self):
+        try:
+            result=display_profile.match_virtual(enable=True)
+            self.notify(f"虚拟副屏已匹配：{result['primary_resolution'][0]}×{result['primary_resolution'][1]}，{result['primary_scale']}%")
+        except Exception as e:
+            self.notify(str(e))
+
+    def focus(self, s):
+        try:
+            if s.valid():
+                s.bring_back()
+                if gui.IsIconic(s.h):
+                    user.ShowWindowAsync(wt.HWND(s.h), 9)
+                gui.SetForegroundWindow(s.h)
+        except Exception:
+            self.notify('请从任务栏切换回原窗口')
+
+    def select(self):
+        h = gui.GetForegroundWindow()
+        if not h or gui.GetClassName(h) in ('Shell_TrayWnd', 'WorkerW', 'Progman'):
+            return
+        for s in self.sources.values():
+            if any(int(v.winId()) == h for v in s.views):
+                h = s.h
+                break
+        if h not in self.sources:
+            if pid(h) == os.getpid():
+                return
+            self.sources[h] = Source(h)
+        View(self, self.sources[h])
+
+    def nativeEvent(self, kind, message):
+        msg = wt.MSG.from_address(int(message))
+        if msg.message == 0x312:
+            try:
+                self.select()
+            except Exception as exc:
+                self.notify(str(exc))
+            return True, 0
+        return super().nativeEvent(kind, message)
+
+    def tick(self):
+        for s in list(self.sources.values()):
+            try:
+                s.tick(self.keep.isChecked())
+            except Exception as exc:
+                self.notify(str(exc))
+                for v in list(s.views):
+                    v.close()
+
+    def shutdown(self):
+        self.timer.stop()
+        user.UnregisterHotKey(wt.HWND(int(self.winId())), 1)
+        for s in list(self.sources.values()):
+            for v in list(s.views):
+                v.close()
+        self.tray.hide()
+
+
+if __name__ == '__main__':
+    # Setup checks run without creating a tray or registering a hotkey.
+    if len(sys.argv)==3 and sys.argv[1] in ('--self-test','--configure-display','--primary-profile'):
+        result={'ok':False}
+        try:
+            if sys.argv[1]=='--primary-profile':
+                w,h,_=display_profile.get_mode(display_profile.primary_device())
+                result={'ok':True,'width':w,'height':h}
+            elif sys.argv[1]=='--configure-display':
+                result=display_profile.match_virtual(enable=True);result['ok']=True
+            else:
+                app=QApplication([])
+                result={'ok':True,'frozen':bool(getattr(sys,'frozen',False)),
+                        'qt':__import__('PySide6').__version__,'numpy':np.__version__,
+                        'display':display_profile.status()}
+        except Exception as e:
+            result={'ok':False,'error':str(e)}
+        Path(sys.argv[2]).write_text(json.dumps(result,ensure_ascii=False),encoding='utf-8')
+        sys.exit(0 if result['ok'] else 1)
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(False)
+    host = Host()
+    if not user.RegisterHotKey(wt.HWND(int(host.winId())), 1, HOTKEY_MODS, HOTKEY_KEY):
+        QMessageBox.information(None, 'Jie 多区镜像', '多区镜像已启动，或 '+HOTKEY_LABEL+' 被占用。')
+        sys.exit(1)
+    host.notify('点击原窗口，按 '+HOTKEY_LABEL+' 拖选。右键镜像可再选一区。')
+    sys.exit(app.exec())

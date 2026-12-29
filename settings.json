@@ -1,0 +1,9 @@
+{
+  "hotkey": {"modifiers": ["Ctrl", "Alt"], "key": "J"},
+  "auto_park": true,
+  "capture_interval_ms": 100,
+  "stale_seconds": 15,
+  "retry_interval_seconds": 45,
+  "initial_view_width": 850,
+  "initial_view_height": 520
+}
