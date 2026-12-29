@@ -1,5 +1,5 @@
-﻿#define AppName "JieCrop 镜像裁剪器"
-#define AppVersion "1.3.1"
+#define AppName "JieCrop 镜像裁剪器"
+#define AppVersion "1.4.0"
 [Setup]
 AppId={{3F949663-872B-4C9A-AE8D-16BFE8D2FD24}
 AppName={#AppName}
@@ -16,7 +16,7 @@ SolidCompression=yes
 WizardStyle=modern
 DisableProgramGroupPage=yes
 OutputDir=build-tools\release
-OutputBaseFilename=JieCrop-Mirror-Setup-1.3.1-x64
+OutputBaseFilename=JieCrop-Mirror-Setup-1.4.0-x64
 LicenseFile=LICENSE
 UninstallDisplayIcon={app}\JieMirror.exe
 CloseApplications=yes

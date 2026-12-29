@@ -33,4 +33,4 @@ if($LASTEXITCODE -ne 0){throw 'Driver helper compilation failed'}
 if($LASTEXITCODE -ne 0){throw 'Bundle failed'}
 & $InnoCompiler "$root\JieCrop.iss"
 if($LASTEXITCODE -ne 0){throw 'Installer build failed'}
-Write-Host "Installer: $build\release\JieCrop-Mirror-Setup-1.3.1-x64.exe"
+Write-Host "Installer: $build\release\JieCrop-Mirror-Setup-1.4.0-x64.exe"

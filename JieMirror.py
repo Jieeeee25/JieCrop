@@ -5,13 +5,14 @@ from pathlib import Path
 import sys
 import time
 import threading
+from auto_park import AutoParkDelay
 import json
 import display_profile
 
 sys.path.insert(0, str(Path(__file__).parent / 'wgc-diagnostic' / 'lib'))
 user = c.windll.user32
 APP_ROOT = Path(sys.executable).parent if getattr(sys, 'frozen', False) else Path(__file__).parent
-DEFAULTS = {"hotkey":{"modifiers":["Ctrl","Alt"],"key":"J"}, "auto_park":True,
+DEFAULTS = {"hotkey":{"modifiers":["Ctrl","Alt"],"key":"J"}, "auto_park":True, "auto_park_delay_seconds":5,
             "capture_interval_ms":100,"stale_seconds":15,"retry_interval_seconds":45,
             "initial_view_width":850,"initial_view_height":520}
 def load_settings():
@@ -24,7 +25,7 @@ def load_settings():
         if not mods or len(set(mods))!=len(mods) or any(x not in names for x in mods) or len(key)!=1 or not key.isascii() or not key.isalnum():
             raise ValueError("invalid hotkey")
         out["hotkey"]={"modifiers":mods,"key":key};out["auto_park"]=cfg.get("auto_park",True) is True
-        for name,lo,hi in [("capture_interval_ms",50,1000),("stale_seconds",10,120),("retry_interval_seconds",30,300),("initial_view_width",300,1600),("initial_view_height",200,1000)]:
+        for name,lo,hi in [("auto_park_delay_seconds",1,60),("capture_interval_ms",50,1000),("stale_seconds",10,120),("retry_interval_seconds",30,300),("initial_view_width",300,1600),("initial_view_height",200,1000)]:
             out[name]=max(lo,min(hi,int(cfg.get(name,DEFAULTS[name]))))
     except FileNotFoundError:
         pass
@@ -41,9 +42,9 @@ try:
     import win32api
     import win32process
     from windows_capture import WindowsCapture
-    from PySide6.QtCore import Qt, QTimer, QRectF
-    from PySide6.QtGui import QImage, QPainter, QColor, QPen
-    from PySide6.QtWidgets import QApplication, QWidget, QMenu, QSystemTrayIcon, QStyle, QMessageBox
+    from PySide6.QtCore import Qt, QTimer, QRectF, QPoint, QPointF, QEvent, QVariantAnimation, QEasingCurve, QAbstractAnimation
+    from PySide6.QtGui import QImage, QPainter, QColor, QPen, QPainterPath, QLinearGradient, QFont
+    from PySide6.QtWidgets import QApplication, QWidget, QMenu, QSystemTrayIcon, QStyle, QMessageBox, QAbstractButton
 except Exception as exc:
     user.MessageBoxW(None, str(exc), 'Jie 多区镜像', 16)
     raise
@@ -142,6 +143,7 @@ class Source:
         self.ended = False
         self.paused = True
         self.restore_at = 0
+        self.auto_park = AutoParkDelay(CONFIG["auto_park_delay_seconds"])
         self.original = None
         self.rescale = False
         self.last = time.monotonic()
@@ -227,6 +229,16 @@ class Source:
         return not self.ended and gui.IsWindow(self.h) and pid(self.h) == self.pid
 
 
+    def source_focused(self):
+        foreground = gui.GetForegroundWindow()
+        if not foreground:
+            return True  # no foreground (e.g. secure desktop): do not move
+        try:
+            # Owned dialogs count as the original window too.
+            return foreground == self.h or gui.GetAncestor(foreground, 3) == gui.GetAncestor(self.h, 3)
+        except Exception:
+            return foreground == self.h
+
     def park(self):
         work = virtual_work()
         if not work or self.original or not self.valid():
@@ -290,14 +302,25 @@ class Source:
             return
         now = time.monotonic()
         minimized = gui.IsIconic(self.h)
-        if minimized and keep and now >= self.restore_at and gui.IsWindowVisible(self.h) and any(
-                v.crop and not v.isMinimized() for v in self.views):
+        cropped = any(v.crop and v.isVisible() and not v.isMinimized() for v in self.views)
+        # The source must be absent from the foreground for a full delay.
+        # A foreground original or owned dialog is never relocated.
+        ready = bool(virtual_work()) if keep and cropped else False
+        if self.auto_park.due(now, enabled=keep, cropped=cropped,
+                              focused=self.source_focused(), parked=bool(self.original),
+                              ready=ready) and now >= self.restore_at:
+            self.restore_at = now + 5
+            try:
+                if not self.source_focused() and self.park():
+                    mirror_log('auto parked source='+str(self.h))
+            except Exception as exc:
+                mirror_log('auto park failed: '+type(exc).__name__)
+        elif minimized and keep and cropped and self.original and ready and now >= self.restore_at:
+            # If an already parked window is minimized, restore without raising it.
             self.restore_at = now + 2
-            if not self.park() and (self.original or not virtual_adapter()):
-                user.ShowWindowAsync(wt.HWND(self.h), 4)
-                gui.SetWindowPos(self.h, 1, 0, 0, 0, 0, 0x4213)
-        # Windows can focus a parked source when another window minimizes.
-        # Only an explicit return or cleanup should move it back.
+            user.ShowWindowAsync(wt.HWND(self.h), 4)
+        minimized = gui.IsIconic(self.h)
+        # No offscreen/always-on-top fallback: without a virtual display, leave the source alone.
         # Static screens may legitimately send no frames. Reopen infrequently,
         # only when the source and a preview are visible, not on each idle tick.
         with self.lock:
@@ -354,7 +377,175 @@ class Source:
             v.setWindowTitle(title + (' | '+status if status else ''))
 
 
+class MorphReturnButton(QAbstractButton):
+    """Right-anchored live capsule; timers and paint are independent of preview."""
+    HEIGHT = 44
+    EXPANDED_WIDTH = 156
+    DELAY_MS = 3000
+    ANIMATION_MS = 380
+
+    def __init__(self, parent, anchor):
+        super().__init__(parent)
+        self.anchor = anchor
+        self.setWindowFlags(Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setAttribute(Qt.WA_ShowWithoutActivating)
+        self.setText('返回原窗口')
+        self.setToolTip('返回原窗口并激活（从虚拟屏恢复）')
+        self.setAccessibleName('返回原窗口')
+        self.setCursor(Qt.PointingHandCursor)
+        self.setMouseTracking(True)
+        self._morph_width = self.EXPANDED_WIDTH
+        self.setFixedHeight(self.HEIGHT)
+        self.setMinimumWidth(self.HEIGHT)
+        self.setMaximumWidth(self.EXPANDED_WIDTH)
+        self.resize(self._morph_width, self.HEIGHT)
+        self._hovered = False
+        self._initial = True
+        self._expanded = True
+        self._pending = None
+        self.collapse_timer = QTimer(self)
+        self.collapse_timer.setSingleShot(True)
+        self.collapse_timer.setTimerType(Qt.PreciseTimer)
+        self.collapse_timer.timeout.connect(self._collapse)
+        self.expand_timer = QTimer(self)
+        self.expand_timer.setSingleShot(True)
+        self.expand_timer.setTimerType(Qt.PreciseTimer)
+        self.expand_timer.timeout.connect(self._hover_expand)
+        self.animation = QVariantAnimation(self)
+        self.animation.setDuration(self.ANIMATION_MS)
+        self.animation.setEasingCurve(QEasingCurve.OutCubic)
+        self.animation.valueChanged.connect(self._set_width)
+        self.animation.finished.connect(self._animation_done)
+        self.pressed.connect(self._pause_animation)
+        self.released.connect(self._resume_animation)
+
+    def _set_width(self, value):
+        self._morph_width = int(value)
+        if self.isVisible():
+            self.anchor()
+        else:
+            self.resize(self._morph_width, self.HEIGHT)
+        self.update()
+
+    def _animate(self, expanded):
+        if self.isDown():
+            self._pending = expanded
+            return
+        self._pending = None
+        self._expanded = expanded
+        self.animation.stop()
+        goal = self.EXPANDED_WIDTH if expanded else self.HEIGHT
+        if self.width() == goal:
+            self._animation_done()
+            return
+        self.animation.setStartValue(self.width())
+        self.animation.setEndValue(goal)
+        self.animation.start()
+
+    def _collapse(self):
+        self._initial = False
+        self.expand_timer.stop()
+        self._animate(False)
+
+    def _hover_expand(self):
+        if self._hovered and not self._expanded:
+            self._animate(True)
+
+    def _animation_done(self):
+        if not self._expanded and self._hovered and self.isVisible():
+            self.expand_timer.start(self.DELAY_MS)
+
+    def _pause_animation(self):
+        if self.animation.state() == QAbstractAnimation.Running:
+            self.animation.pause()
+
+    def _resume_animation(self):
+        if self._pending is not None:
+            self._animate(self._pending)
+        elif self.animation.state() == QAbstractAnimation.Paused:
+            self.animation.resume()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.animation.stop()
+        self.expand_timer.stop()
+        self._initial = self._expanded = True
+        self._hovered = False
+        self._pending = None
+        self._morph_width = self.EXPANDED_WIDTH
+        self.resize(self._morph_width, self.HEIGHT)
+        self.collapse_timer.start(self.DELAY_MS)
+        self.update()
+
+    def hideEvent(self, event):
+        self.animation.stop()
+        self.collapse_timer.stop()
+        self.expand_timer.stop()
+        self._hovered = False
+        super().hideEvent(event)
+
+    def enterEvent(self, event):
+        super().enterEvent(event)
+        self._hovered = True
+        if self._expanded:
+            if not self._initial:
+                self.collapse_timer.stop()
+        elif self.animation.state() == QAbstractAnimation.Stopped:
+            self.expand_timer.start(self.DELAY_MS)
+        self.update()
+
+    def leaveEvent(self, event):
+        super().leaveEvent(event)
+        self._hovered = False
+        self.expand_timer.stop()
+        if self._expanded:
+            self.collapse_timer.start(self.DELAY_MS)
+        self.update()
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        outline = QRectF(1, 1, w-2, h-2)
+        gradient = QLinearGradient(0, 0, w, h)
+        if self.isDown():
+            gradient.setColorAt(0, QColor('#1656ba')); gradient.setColorAt(1, QColor('#233ea0'))
+        elif self._hovered:
+            gradient.setColorAt(0, QColor('#2499f5')); gradient.setColorAt(1, QColor('#3365e9'))
+        else:
+            gradient.setColorAt(0, QColor('#087fe7')); gradient.setColorAt(1, QColor('#2455d4'))
+        painter.setBrush(gradient)
+        painter.setPen(QPen(QColor('#b4e0ff'), 1.6))
+        painter.drawRoundedRect(outline, (h-2)/2, (h-2)/2)
+
+        # Keep the icon permanently on the right anchor at a fixed 18px size.
+        cx, cy = w-h/2, h/2
+        arrow = QPainterPath(QPointF(cx-8, cy-3))
+        arrow.lineTo(cx+2, cy-3)
+        arrow.cubicTo(cx+8, cy-3, cx+8, cy+7, cx+1, cy+7)
+        arrow.lineTo(cx-1, cy+7)
+        head = QPainterPath(QPointF(cx-3, cy-8))
+        head.lineTo(cx-8, cy-3); head.lineTo(cx-3, cy+2)
+        pen = QPen(QColor('#ffffff'), 2.35, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        painter.setPen(pen); painter.setBrush(Qt.NoBrush)
+        painter.drawPath(arrow); painter.drawPath(head)
+        # One line only. Fade fully before the available text space vanishes.
+        opacity = max(0.0, min(1.0, (w-94)/float(self.EXPANDED_WIDTH-94)))
+        if opacity > 0:
+            painter.save()
+            painter.setOpacity(opacity)
+            painter.setClipRect(QRectF(10, 0, max(0, w-h-10), h))
+            font = QFont('Microsoft YaHei UI')
+            font.setPixelSize(15); font.setWeight(QFont.DemiBold)
+            painter.setFont(font); painter.setPen(QColor('#ffffff'))
+            painter.drawText(QRectF(14, 0, self.EXPANDED_WIDTH-h-14, h),
+                             Qt.AlignVCenter | Qt.AlignLeft | Qt.TextSingleLine, '返回原窗口')
+            painter.restore()
+
+
 class View(QWidget):
+    TOOLBAR_HEIGHT = 54
     def __init__(self, host, source):
         super().__init__(None, Qt.Window | Qt.WindowStaysOnTopHint)
         self.host, self.source = host, source
@@ -362,23 +553,109 @@ class View(QWidget):
         self.interactive = False
         self.crop = self.start = None
         self.target = QRectF()
+        self._toolbar_inset = False
+        self.return_button = MorphReturnButton(self, self.position_toolbar)
+        self.return_button.clicked.connect(self.return_to_source)
+        self.return_button.hide()
         self.setMinimumSize(120, 48)
         self.resize(CONFIG["initial_view_width"], CONFIG["initial_view_height"])
         source.views.add(self)
         self.show()
 
+    def return_to_source(self):
+        # A real child button consumes the click, never forwards it to the crop.
+        self.host.focus(self.source)
+
+    def sync_toolbar(self):
+        self.setMinimumSize(120, 48)
+        self.position_toolbar()
+
+    def position_toolbar(self):
+        if not hasattr(self, 'return_button'):
+            return
+        button = self.return_button
+        if not self.crop or not self.isVisible() or self.isMinimized():
+            button.hide()
+            self._toolbar_inset = False
+            return
+        screen = self.screen()
+        if screen is None:
+            button.hide()
+            return
+        available = screen.availableGeometry()
+        frame = self.frameGeometry()
+        origin = self.mapToGlobal(QPoint(0, 0))
+        full = button.EXPANDED_WIDTH
+        h = button.HEIGHT
+        gap, margin = 6, 9
+        # Decide with full capsule size, not transient width: expansion cannot
+        # change placement or shift the right edge. Small crops stay unobstructed.
+        small = (self.width() < 300 or self.height() < 150 or
+                 full*h > self.width()*self.height()*0.12)
+        inset = False
+        if not small:
+            right, y = origin.x()+self.width()-margin, origin.y()+self.height()-h-margin
+        elif frame.bottom()+gap+h+1 <= available.bottom():
+            right, y = frame.right()+1, frame.bottom()+gap+1
+        elif frame.right()+gap+full+1 <= available.right():
+            right, y = frame.right()+gap+full+1, frame.bottom()-h+1
+        else:
+            # No outside room near a screen corner: a separate bottom stripe.
+            inset = True
+            right = origin.x()+self.width()-margin
+            y = origin.y()+self.height()-h-5
+        right = max(available.left()+full+2, min(right, available.right()-1))
+        y = max(available.top()+2, min(y, available.bottom()-h-1))
+        if self._toolbar_inset != inset:
+            self._toolbar_inset = inset
+            self.setMinimumSize(170 if inset else 120, 48 + (self.TOOLBAR_HEIGHT if inset else 0))
+            self.update()
+        if not button.isVisible():
+            button.show()
+            button.raise_()
+        button.setGeometry(right-button._morph_width, y, button._morph_width, h)
+
+    def resizeEvent(self, event):
+        self.position_toolbar()
+        super().resizeEvent(event)
+
+    def moveEvent(self, event):
+        self.position_toolbar()
+        super().moveEvent(event)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.position_toolbar()
+
+    def hideEvent(self, event):
+        if hasattr(self, 'return_button'):
+            self.return_button.hide()
+        super().hideEvent(event)
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() == QEvent.WindowStateChange:
+            QTimer.singleShot(0, self.position_toolbar)
+
     def paintEvent(self, event):
         p = QPainter(self)
         p.fillRect(self.rect(), QColor('#16202c'))
+        bottom = self.TOOLBAR_HEIGHT if self.crop and self._toolbar_inset else 0
+        content = QRectF(0, 0, self.width(), max(1, self.height()-bottom))
+        if bottom:
+            y = self.height()-bottom
+            p.fillRect(QRectF(0, y, self.width(), bottom), QColor('#1c2938'))
+            p.setPen(QPen(QColor('#33485c'), 1))
+            p.drawLine(0, y, self.width(), y)
         image = self.source.image
         if image is None:
             p.setPen(Qt.white)
-            p.drawText(self.rect(), Qt.AlignCenter, '正在等待原窗口绘制…')
+            p.drawText(content, Qt.AlignCenter, '正在等待原窗口绘制…')
             return
         r = self.crop or QRectF(image.rect())
-        scale = min(self.width()/r.width(), self.height()/r.height())
+        scale = min(content.width()/r.width(), content.height()/r.height())
         w, h = r.width()*scale, r.height()*scale
-        self.target = QRectF((self.width()-w)/2, (self.height()-h)/2, w, h)
+        self.target = QRectF((content.width()-w)/2, (content.height()-h)/2, w, h)
         p.setRenderHint(QPainter.SmoothPixmapTransform)
         p.drawImage(self.target, image, r)
         if self.start is not None:
@@ -428,8 +705,10 @@ class View(QWidget):
         self.start = None
         if min(box.width(), box.height()) >= 6:
             self.crop = QRectF(self.map_point(box.topLeft()), self.map_point(box.bottomRight()))
+            self.source.auto_park.reset()
             k = min(1/self.devicePixelRatioF(), 900/self.crop.width(), 600/self.crop.height())
-            self.resize(round(self.crop.width()*k), round(self.crop.height()*k))
+            self.sync_toolbar()
+            self.resize(round(self.crop.width()*k), round(self.crop.height()*k)+(self.TOOLBAR_HEIGHT if self._toolbar_inset else 0))
         self.update()
 
     def keyPressEvent(self, e):
@@ -442,6 +721,7 @@ class View(QWidget):
         def reset():
             self.interactive = False
             self.crop = self.start = None
+            self.sync_toolbar()
             self.resize(CONFIG["initial_view_width"], CONFIG["initial_view_height"])
             self.update()
         menu.addAction('重新框选', reset)
@@ -456,7 +736,7 @@ class View(QWidget):
             a.setCheckable(True)
             a.setChecked(self.interactive)
             a.triggered.connect(lambda on: setattr(self, 'interactive', on))
-        menu.addAction('回到原窗口', lambda: self.host.focus(self.source))
+        menu.addAction('回到原窗口', self.return_to_source)
         menu.addAction('关闭此区域', self.close)
         menu.exec(e.globalPos())
         menu.deleteLater()
@@ -471,6 +751,7 @@ class View(QWidget):
             self.host.notify(str(exc))
 
     def closeEvent(self, e):
+        self.return_button.hide()
         s = self.source
         s.views.discard(self)
         if not s.views and self.host.sources.pop(s.h, None):
@@ -486,7 +767,7 @@ class Host(QWidget):
         self.tray.setToolTip('Jie 多区镜像 · '+HOTKEY_LABEL)
         menu = QMenu(self)
         menu.addAction(HOTKEY_LABEL+'  框选当前窗口').setEnabled(False)
-        self.keep = menu.addAction('最小化时移至已连接的虚拟屏')
+        self.keep = menu.addAction(f'离开原窗口 {CONFIG["auto_park_delay_seconds"]} 秒后自动移至虚拟屏')
         self.keep.setCheckable(True)
         self.keep.setChecked(CONFIG["auto_park"])
         toggle = menu.addAction('虚拟副屏', self.toggle_display)
@@ -524,9 +805,16 @@ class Host(QWidget):
         try:
             if s.valid():
                 s.bring_back()
+                s.auto_park.reset()
                 if gui.IsIconic(s.h):
-                    user.ShowWindowAsync(wt.HWND(s.h), 9)
-                gui.SetForegroundWindow(s.h)
+                    gui.ShowWindow(s.h, 9)
+                try:
+                    gui.SetForegroundWindow(s.h)
+                except Exception:
+                    # A directly clicked mirror normally owns foreground permission.
+                    # A normal z-order raise may help; never set TOPMOST.
+                    gui.BringWindowToTop(s.h)
+                    gui.SetForegroundWindow(s.h)
         except Exception:
             self.notify('请从任务栏切换回原窗口')
 
@@ -535,7 +823,9 @@ class Host(QWidget):
         if not h or gui.GetClassName(h) in ('Shell_TrayWnd', 'WorkerW', 'Progman'):
             return
         for s in self.sources.values():
-            if any(int(v.winId()) == h for v in s.views):
+            if any(int(v.winId()) == h or
+                   (v.return_button.isVisible() and int(v.return_button.winId()) == h)
+                   for v in s.views):
                 h = s.h
                 break
         if h not in self.sources:
@@ -584,7 +874,14 @@ if __name__ == '__main__':
                 result=display_profile.match_virtual(enable=True);result['ok']=True
             else:
                 app=QApplication([])
+                probe_parent=QWidget()
+                probe=MorphReturnButton(probe_parent,lambda:None)
+                assert (probe.width(),probe.height())==(156,44)
+                assert probe.DELAY_MS==3000 and probe.ANIMATION_MS==380
+                assert AutoParkDelay(5).seconds==5
+                probe.close()
                 result={'ok':True,'frozen':bool(getattr(sys,'frozen',False)),
+                        'morph_button':{'expanded':156,'collapsed':44,'delay_ms':3000,'animation_ms':380},
                         'qt':__import__('PySide6').__version__,'numpy':np.__version__,
                         'display':display_profile.status()}
         except Exception as e:
