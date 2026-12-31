@@ -8,6 +8,7 @@ import ctypes as c
 from ctypes import wintypes as w
 import time
 import win32api as a
+import win32gui
 
 U=c.windll.user32
 SCALES=(100,125,150,175,200,225,250,300,350,400,450,500)
@@ -71,14 +72,44 @@ def paths():
         return out
     raise RuntimeError('显示布局正在变化，请稍后重试')
 
+def effective_scale(device):
+    # Use a hidden per-monitor-aware window, even in the non-Qt installer probe.
+    set_context = U.SetThreadDpiAwarenessContext
+    set_context.restype = c.c_void_p
+    previous = set_context(c.c_void_p(-4))
+    if not previous:
+        raise RuntimeError('无法切换到逐屏 DPI 读取模式')
+    try:
+        for monitor, _, rect in a.EnumDisplayMonitors():
+            if a.GetMonitorInfo(monitor)['Device'].upper() != device.upper():
+                continue
+            l,t,r,b = rect
+            hwnd = win32gui.CreateWindowEx(0, 'Static', '', 0x80000000,
+                                           (l+r)//2, (t+b)//2, 1, 1, 0, 0, 0, None)
+            try:
+                dpi = U.GetDpiForWindow(w.HWND(hwnd))
+                if dpi and a.MonitorFromWindow(hwnd, 0) == monitor:
+                    return round(dpi * 100 / 96)
+                raise RuntimeError('无法核实目标屏幕的实际 DPI')
+            finally:
+                win32gui.DestroyWindow(hwnd)
+        raise RuntimeError('目标屏幕未连接')
+    finally:
+        set_context(c.c_void_p(previous))
+
 def read_scale(device):
-    adapter,source=paths()[device.upper()]
+    source_info=paths().get(device.upper())
+    if source_info is None:
+        return effective_scale(device),None
+    adapter,source=source_info
     p=ScaleInfo(Header(-3,c.sizeof(ScaleInfo),adapter,source))
     e=U.DisplayConfigGetDeviceInfo(c.byref(p))
-    if e:raise OSError(e,'读取 DPI 缩放')
     i=p.current-p.minimum
-    if p.minimum>0 or p.maximum<0 or i<0 or i>=len(SCALES) or p.current<p.minimum or p.current>p.maximum:
-        raise RuntimeError('Windows DPI 返回值超出已知范围')
+    if e or not (p.minimum <= 0 <= p.maximum and p.minimum <= p.current <= p.maximum
+                 and 0 <= i < len(SCALES)):
+        # Some VDD modes report current=-10 outside their declared range.
+        # The effective scale is usable for comparison, never as a write packet.
+        return effective_scale(device),None
     return SCALES[i],p
 
 def get_mode(device):
@@ -105,9 +136,12 @@ def canvas_mode(device,primary_mode):
 def status():
     p=primary_device();v=virt_name()
     pm=get_mode(p);vm=get_mode(v)
-    ps,_=read_scale(p);vs,_=read_scale(v)
+    ps,pp=read_scale(p);vs,vp=read_scale(v)
     return {'primary':p,'virtual':v,'primary_resolution':pm[:2],
             'virtual_resolution':vm[:2],'primary_scale':ps,'virtual_scale':vs,
+            'scale_matched':ps==vs,
+            'primary_scale_source':'preset' if pp else 'GetDpiForWindow',
+            'virtual_scale_source':'preset' if vp else 'GetDpiForWindow',
             'matched':vm[:2] in canvas_candidates(v,pm) and ps==vs,
             'preferred_resolution':canvas_mode(v,pm)}
 
@@ -138,6 +172,8 @@ def match_virtual(enable=False):
     desired,_=read_scale(p)
     current,packet=read_scale(v)
     if current!=desired:
+        if packet is None or desired not in SCALES:
+            raise RuntimeError(f'虚拟屏缩放为 {current}%，主屏为 {desired}%。无法安全自动调整，请在 Windows 显示设置中手动匹配虚拟屏。')
         idx=SCALES.index(desired)+packet.minimum
         if not packet.minimum<=idx<=packet.maximum:raise RuntimeError(f'虚拟副屏不支持 {desired}% 缩放')
         if v==primary_device():raise RuntimeError('主屏已变化，停止')

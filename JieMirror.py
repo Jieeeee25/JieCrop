@@ -7,6 +7,9 @@ import time
 import threading
 import weakref
 from parking_layout import park_layout, valid_layout
+from window_edges import MirrorWindow
+from desktop_selection import DesktopSelection
+from mirror_input import MirrorInput, BUTTONS
 _PARKED = weakref.WeakSet()
 from auto_park import AutoParkDelay
 from mirror_diagnostics import DIAG, CaptureTrace, DiagnosticLog
@@ -112,29 +115,6 @@ def bounds(h):
     return r.left, r.top, r.right-r.left, r.bottom-r.top
 
 
-def send_mouse(h, image, point, delta=0):
-    # WGC includes the visible non-client frame. Reject stale geometry and title bars.
-    x, y, w, height = bounds(h)
-    if abs(w-image.width()) > 2 or abs(height-image.height()) > 2:
-        raise ValueError('画面尺寸不匹配，请在原窗口操作')
-    screen = (x+int(point.x()), y+int(point.y()))
-    while True:
-        a, b = gui.ScreenToClient(h, screen)
-        _, _, cw, ch = gui.GetClientRect(h)
-        if not (0 <= a < cw and 0 <= b < ch):
-            raise ValueError('仅支持窗口内容区')
-        child = gui.ChildWindowFromPointEx(h, (a, b), 7)
-        if not child or child == h:
-            break
-        h = child
-    if delta:
-        gui.PostMessage(h, 0x20a, (delta & 65535) << 16,
-                        (screen[0] & 65535) | ((screen[1] & 65535) << 16))
-    else:
-        pos = a | (b << 16)
-        gui.PostMessage(h, 0x200, 0, pos)
-        gui.PostMessage(h, 0x201, 1, pos)
-        gui.PostMessage(h, 0x202, 0, pos)
 
 
 class Source:
@@ -419,8 +399,12 @@ class Source:
             self.diagnostic_snapshot(keep,now=now,minimized=minimized,visible=visible,broken=bool(broken or self.capture_broken))
         for v in self.views:
             v.sync_return_state()
+            if self.paused and v.interactive and v.pointer.buttons:
+                v.pointer.cancel()
             title = '拖选区域 · Esc 取消' if not v.crop else (
-                '镜像 · 可点击' if v.interactive else '镜像 · 右键菜单')
+                ('键鼠 · 暂停' if self.paused else
+                 '键盘已连接' if gui.GetForegroundWindow() == self.h else '键鼠 · 点击后输入')
+                if v.interactive else '镜像 · 右键菜单')
             v.setWindowTitle(title + (' | '+status if status else ''))
 
     def diagnostic_snapshot(self,keep,force=False,now=None,minimized=None,visible=None,broken=None):
@@ -465,9 +449,9 @@ class MorphReturnButton(QAbstractButton):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         self._parked = False
-        self.setText('移至虚拟屏')
-        self.setToolTip('立即将原窗口移至虚拟屏')
-        self.setAccessibleName('移至虚拟屏')
+        self.setText('聚焦')
+        self.setToolTip('聚焦：将原窗口移至虚拟屏，保留实时镜像')
+        self.setAccessibleName('聚焦')
         self.setCursor(Qt.PointingHandCursor)
         self.setMouseTracking(True)
         self._morph_width = self.EXPANDED_WIDTH
@@ -500,10 +484,10 @@ class MorphReturnButton(QAbstractButton):
         if parked == self._parked:
             return
         self._parked = parked
-        label = '返回原窗口' if parked else '移至虚拟屏'
+        label = '返回原窗口' if parked else '聚焦'
         self.setText(label)
         self.setAccessibleName(label)
-        self.setToolTip('返回原窗口并激活（从虚拟屏恢复）' if parked else '立即将原窗口移至虚拟屏')
+        self.setToolTip('返回原窗口并激活（从虚拟屏恢复）' if parked else '聚焦：将原窗口移至虚拟屏，保留实时镜像')
         self.update()
 
     def _set_width(self, value):
@@ -636,11 +620,12 @@ class MorphReturnButton(QAbstractButton):
             painter.restore()
 
 
-class View(QWidget):
+class View(MirrorWindow):
     TOOLBAR_HEIGHT = 54
-    def __init__(self, host, source):
+    def __init__(self, host, source, crop=None, screen=None):
         super().__init__(None, Qt.Window | Qt.WindowStaysOnTopHint)
         self.host, self.source = host, source
+        self.pointer = MirrorInput(source, bounds)
         self.setAttribute(Qt.WA_DeleteOnClose)
         self.interactive = False
         self.crop = self.start = None
@@ -651,9 +636,14 @@ class View(QWidget):
         self.return_button = MorphReturnButton(self, self.position_toolbar)
         self.return_button.clicked.connect(self.toggle_source)
         self.return_button.hide()
-        self.setMinimumSize(120, 48)
+        if screen is not None:
+            self.setScreen(screen)
+        self.setMinimumSize(120, 48 + self.HEADER)
         self.resize(CONFIG["initial_view_width"], CONFIG["initial_view_height"])
         source.views.add(self)
+        if crop is not None:
+            self.apply_crop(crop)
+            self.setWindowTitle('镜像 · 右键菜单')
         self.show()
 
     def return_to_source(self):
@@ -675,7 +665,7 @@ class View(QWidget):
             view.sync_return_state()
 
     def sync_toolbar(self):
-        self.setMinimumSize(120, 48)
+        self.setMinimumSize(120, 48 + self.HEADER)
         self.position_toolbar()
 
     def position_toolbar(self):
@@ -699,14 +689,16 @@ class View(QWidget):
         gap, margin = 6, 9
         # Decide with full capsule size, not transient width: expansion cannot
         # change placement or shift the right edge. Small crops stay unobstructed.
-        small = (self.width() < 300 or self.height() < 150 or
+        small = (self.width() < 300 or self.height()-self.HEADER < 150 or
                  full*h > self.width()*self.height()*0.12)
         inset = False
         if not small:
             right, y = origin.x()+self.width()-margin, origin.y()+self.height()-h-margin
-        elif frame.bottom()+gap+h+1 <= available.bottom():
+        elif (frame.bottom()+gap+h+1 <= available.bottom() and
+              self.button_fits(frame.right()+1, frame.bottom()+gap+1, full, h)):
             right, y = frame.right()+1, frame.bottom()+gap+1
-        elif frame.right()+gap+full+1 <= available.right():
+        elif (frame.right()+gap+full+1 <= available.right() and
+              self.button_fits(frame.right()+gap+full+1, frame.bottom()-h+1, full, h)):
             right, y = frame.right()+gap+full+1, frame.bottom()-h+1
         else:
             # No outside room near a screen corner: a separate bottom stripe.
@@ -717,7 +709,7 @@ class View(QWidget):
         y = max(available.top()+2, min(y, available.bottom()-h-1))
         if self._toolbar_inset != inset:
             self._toolbar_inset = inset
-            self.setMinimumSize(170 if inset else 120, 48 + (self.TOOLBAR_HEIGHT if inset else 0))
+            self.setMinimumSize(170 if inset else 120, 48 + (self.TOOLBAR_HEIGHT if inset else self.HEADER))
             self.update()
         if not button.isVisible():
             button.show()
@@ -725,10 +717,12 @@ class View(QWidget):
         button.setGeometry(right-button._morph_width, y, button._morph_width, h)
 
     def resizeEvent(self, event):
+        self.peer_timer.start(40)
         self.position_toolbar()
         super().resizeEvent(event)
 
     def moveEvent(self, event):
+        self.peer_timer.start(40)
         self.position_toolbar()
         super().moveEvent(event)
 
@@ -738,19 +732,23 @@ class View(QWidget):
 
     def hideEvent(self, event):
         if hasattr(self, 'return_button'):
+            self.pointer.cancel()
             self.return_button.hide()
         super().hideEvent(event)
+        self.update_peer_buttons()
 
     def changeEvent(self, event):
         super().changeEvent(event)
+        if event.type() == QEvent.ActivationChange and not self.isActiveWindow() and hasattr(self, 'pointer'):
+            self.pointer.cancel()
         if event.type() == QEvent.WindowStateChange:
             QTimer.singleShot(0, self.position_toolbar)
 
     def paintEvent(self, event):
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor('#16202c'))
+        self.paint_frame(p)
         bottom = self.TOOLBAR_HEIGHT if self.crop and self._toolbar_inset else 0
-        content = QRectF(0, 0, self.width(), max(1, self.height()-bottom))
+        content = QRectF(0, self.HEADER, self.width(), max(1, self.height()-bottom-self.HEADER))
         if bottom:
             y = self.height()-bottom
             p.fillRect(QRectF(0, y, self.width(), bottom), QColor('#1c2938'))
@@ -764,7 +762,7 @@ class View(QWidget):
         r = self.crop or QRectF(image.rect())
         scale = min(content.width()/r.width(), content.height()/r.height())
         w, h = r.width()*scale, r.height()*scale
-        self.target = QRectF((content.width()-w)/2, (content.height()-h)/2, w, h)
+        self.target = QRectF((content.width()-w)/2, content.top()+(content.height()-h)/2, w, h)
         p.setRenderHint(QPainter.SmoothPixmapTransform)
         p.drawImage(self.target, image, r)
         if isinstance(getattr(self.source,'trace',None),CaptureTrace):
@@ -772,72 +770,114 @@ class View(QWidget):
             self.diag_paint_at=time.monotonic()
         if self.start is not None:
             box = QRectF(self.start, self.end).normalized().intersected(self.target)
-            p.fillRect(box, QColor(43, 170, 244, 60))
-            p.setPen(QPen(QColor('#49d8ff'), 2))
-            p.drawRect(box)
+            self.paint_selection(p, box, scale)
 
     def map_point(self, point):
         r = self.crop or QRectF(self.source.image.rect())
         return r.topLeft() + (point-self.target.topLeft())*(r.width()/self.target.width())
 
-    def forward(self, e, delta=0):
+    def set_interactive(self, enabled):
+        self.pointer.cancel()
+        self.interactive = enabled
+        if enabled:
+            self.host.notify('点击输入框并确认光标后再打字。键盘直接操作原窗口。右键标题栏可退出键鼠模式。')
+
+    def forward(self, e, action):
         s = self.source
         try:
-            if not s.valid() or gui.IsIconic(s.h) or s.paused:
-                raise ValueError('原窗已最小化、捕获断开或尚无画面，请右键重新连接')
-            with s.lock:
-                before = s.arrived
-                seq = s.trace.captured if isinstance(getattr(s,'trace',None),CaptureTrace) else None
+            pos = e.position()
+            if self.pointer.buttons:
+                # Keep drags inside this crop even when the pointer crosses its edge.
+                pos = QPointF(max(self.target.left(), min(pos.x(), self.target.right()-.01)),
+                              max(self.target.top(), min(pos.y(), self.target.bottom()-.01)))
+            before = s.arrived
+            trace = getattr(s, 'trace', None)
+            seq = trace.captured if isinstance(trace, CaptureTrace) else None
             issued = time.monotonic()
-            send_mouse(s.h, s.image, self.map_point(e.position()), delta)
-            s.sent_at = time.monotonic()
-            s.sent_frame = before
-            if isinstance(getattr(s,'trace',None),CaptureTrace):s.trace.input_sent('wheel' if delta else 'click',issued,seq=seq)
+            self.pointer.dispatch(action, e, self.map_point(pos))
+            if action == 'move':
+                return
+            if action == 'up' and e.button() == Qt.LeftButton and not self.pointer.buttons:
+                if not self.pointer.activate_keyboard(int(self.winId())):
+                    self.host.notify('原窗口未获得键盘焦点，请确认标题栏显示“键盘已连接”后再输入。')
+            if action in ('up', 'wheel'):
+                s.sent_at, s.sent_frame = issued, before
+                if isinstance(trace, CaptureTrace):
+                    trace.input_sent('wheel' if action == 'wheel' else 'click', issued, seq=seq)
         except Exception as exc:
-            if isinstance(getattr(s,'trace',None),CaptureTrace):s.trace.event("input_dispatch_failed",error_type=type(exc).__name__,paused=bool(s.paused))
-            self.host.notify(str(exc))
+            self.pointer.cancel()
+            if action != 'move':
+                if isinstance(getattr(s,'trace',None),CaptureTrace):
+                    s.trace.event('input_dispatch_failed',error_type=type(exc).__name__,paused=bool(s.paused))
+                self.host.notify(str(exc))
 
     def mousePressEvent(self, e):
-        if e.button() != Qt.LeftButton or not self.target.contains(e.position()):
+        if self.frame_press(e) or not self.target.contains(e.position()):
             return
-        if not self.crop:
+        if not self.crop and e.button() == Qt.LeftButton:
             self.start = self.end = e.position()
-        elif self.interactive:
-            self.forward(e)
+        elif self.crop and self.interactive and e.button() in BUTTONS:
+            self.forward(e, 'down')
         elif isinstance(getattr(self.source,'trace',None),CaptureTrace):
             self.source.trace.event("input_ignored_interaction_disabled")
 
+    def mouseDoubleClickEvent(self, e):
+        if self.interactive and self.target.contains(e.position()) and e.button() in BUTTONS:
+            self.forward(e, 'double')
+        else:
+            super().mouseDoubleClickEvent(e)
+
     def wheelEvent(self, e):
-        if self.interactive and self.target.contains(e.position()) and e.angleDelta().y():
-            self.forward(e, e.angleDelta().y())
+        if self.interactive and self.target.contains(e.position()):
+            self.forward(e, 'wheel')
 
     def mouseMoveEvent(self, e):
         if self.start is not None:
             self.end = e.position()
             self.update()
+        else:
+            super().mouseMoveEvent(e)
+            if self.interactive and (self.pointer.buttons or self.target.contains(e.position())):
+                self.forward(e, 'move')
+            elif self.interactive:
+                self.pointer.leave()
+
+    def leaveEvent(self, e):
+        if not self.pointer.buttons:
+            self.pointer.leave()
+        super().leaveEvent(e)
 
     def mouseReleaseEvent(self, e):
+        if self.interactive and self.pointer.buttons and e.button() in BUTTONS:
+            self.forward(e, 'up')
+            return
         if self.start is None:
             return
         box = QRectF(self.start, e.position()).normalized().intersected(self.target)
         self.start = None
         if min(box.width(), box.height()) >= 6:
-            self.crop = QRectF(self.map_point(box.topLeft()), self.map_point(box.bottomRight()))
-            self.source.auto_park.reset()
-            k = min(1/self.devicePixelRatioF(), 900/self.crop.width(), 600/self.crop.height())
-            self.sync_toolbar()
-            self.resize(round(self.crop.width()*k), round(self.crop.height()*k)+(self.TOOLBAR_HEIGHT if self._toolbar_inset else 0))
+            self.apply_crop(QRectF(self.map_point(box.topLeft()), self.map_point(box.bottomRight())))
         self.update()
+
+    def apply_crop(self, crop):
+        self.crop = crop
+        self.source.auto_park.reset()
+        k = self.crop_scale(crop.width(), crop.height())
+        self.sync_toolbar()
+        self.resize(round(crop.width()*k), self.HEADER+round(crop.height()*k)+(self.TOOLBAR_HEIGHT if self._toolbar_inset else 0))
 
     def keyPressEvent(self, e):
         if e.key() == Qt.Key_Escape and not self.crop:
             self.close()
 
     def contextMenuEvent(self, e):
+        if self.interactive and self.target.contains(e.pos()):
+            e.accept()
+            return
         menu = QMenu(self)
         menu.addAction('同一窗口再选一区', lambda: View(self.host, self.source))
         def reset():
-            self.interactive = False
+            self.set_interactive(False)
             self.crop = self.start = None
             self.sync_toolbar()
             self.resize(CONFIG["initial_view_width"], CONFIG["initial_view_height"])
@@ -849,11 +889,11 @@ class View(QWidget):
         menu.addAction('重新连接画面', reconnect)
         if self.crop:
             if not self.source.original:
-                menu.addAction('移到虚拟副屏' if virtual_work() else '连接虚拟副屏并移入', self.park)
-            a = menu.addAction('转发左键和滚轮（试验）')
+                menu.addAction('聚焦' if virtual_work() else '连接虚拟副屏并聚焦', self.park)
+            a = menu.addAction('键鼠操作（右键标题栏退出）')
             a.setCheckable(True)
             a.setChecked(self.interactive)
-            a.triggered.connect(lambda on: setattr(self, 'interactive', on))
+            a.triggered.connect(self.set_interactive)
         menu.addAction('回到原窗口', self.return_to_source)
         menu.addAction('关闭此区域', self.close)
         menu.addAction('标记画面卡住（记录诊断）', lambda: self.host.mark_diagnostics(self.source))
@@ -870,6 +910,7 @@ class View(QWidget):
             self.host.notify(str(exc))
 
     def closeEvent(self, e):
+        self.pointer.cancel()
         self.return_button.hide()
         s = self.source
         s.views.discard(self)
@@ -925,6 +966,7 @@ class Host(QWidget):
     def __init__(self):
         super().__init__()
         self.sources = {}
+        self.selection = None
         DIAG.start()
         self._settings_open = False
         self.hotkeys = HotkeyRegistration(
@@ -1040,20 +1082,43 @@ class Host(QWidget):
             self.notify('请从任务栏切换回原窗口')
 
     def select(self):
+        if self.selection is not None:
+            self.selection.close()
+            return
         h = gui.GetForegroundWindow()
         if not h or gui.GetClassName(h) in ('Shell_TrayWnd', 'WorkerW', 'Progman'):
+            self.notify('请先点击要镜像的应用窗口，再按快捷键。')
             return
         for s in self.sources.values():
             if any(int(v.winId()) == h or
                    (v.return_button.isVisible() and int(v.return_button.winId()) == h)
                    for v in s.views):
+                self.focus(s)
                 h = s.h
                 break
-        if h not in self.sources:
-            if pid(h) == os.getpid():
+        owner = pid(h)
+        if owner == os.getpid() or gui.IsIconic(h):
+            return
+        frame = bounds(h)
+
+        def finish(crop):
+            screen = self.selection.screen()
+            self.selection = None
+            if crop is None:
                 return
-            self.sources[h] = Source(h)
-        View(self, self.sources[h])
+            try:
+                if (not gui.IsWindow(h) or pid(h) != owner or not gui.IsWindowVisible(h)
+                        or gui.IsIconic(h) or bounds(h) != frame):
+                    self.notify('原窗口已移动、缩放或关闭，请重新框选。')
+                    return
+                if h not in self.sources:
+                    self.sources[h] = Source(h)
+                View(self, self.sources[h], crop, screen)
+            except Exception as exc:
+                self.notify(str(exc))
+
+        self.selection = DesktopSelection(h, frame, finish)
+        self.selection.begin()
 
     def nativeEvent(self, kind, message):
         msg = wt.MSG.from_address(int(message))
@@ -1072,7 +1137,8 @@ class Host(QWidget):
         for s in list(self.sources.values()):
             try:
                 DIAG.heartbeat("source_tick:"+str(s.h))
-                s.tick(self.keep.isChecked())
+                selecting = self.selection is not None and self.selection.hwnd == s.h
+                s.tick(self.keep.isChecked() and not selecting)
             except Exception as exc:
                 DIAG.emit("source_tick_exception",source=s.h,error_type=type(exc).__name__)
                 self.notify(str(exc))
@@ -1083,6 +1149,8 @@ class Host(QWidget):
 
     def shutdown(self):
         self.timer.stop()
+        if self.selection is not None:
+            self.selection.close()
         self.hotkeys.close()
         for s in list(self.sources.values()):
             for v in list(s.views):
@@ -1106,6 +1174,9 @@ if __name__ == '__main__':
                 probe_parent=QWidget()
                 probe=MorphReturnButton(probe_parent,lambda:None)
                 assert (probe.width(),probe.height())==(156,44)
+                assert probe.text()=='聚焦' and probe.accessibleName()=='聚焦'
+                probe.set_parked(True); assert probe.text()=='返回原窗口'
+                probe.set_parked(False); assert probe.text()=='聚焦'
                 assert probe.DELAY_MS==3000 and probe.HOVER_DELAY_MS==500 and probe.ANIMATION_MS==380
                 assert AutoParkDelay(5).seconds==5
                 probe.close()
@@ -1120,7 +1191,7 @@ if __name__ == '__main__':
                     log.emit("self_test",ok=True);log.close()
                     rows=[json.loads(line) for line in log.path.read_text(encoding='utf-8').splitlines()]
                     assert any(row.get("event")=="self_test" and row.get("ok") for row in rows)
-                    assert any(row.get("event")=="app_start" and row.get("app_version")=="1.4.2" for row in rows)
+                    assert any(row.get("event")=="app_start" and row.get("app_version")=="1.5.1" for row in rows)
                 from parking_layout import park_layout
                 test_work=(0,0,7680,4272); test_rects=[]
                 for _ in range(9):test_rects=park_layout(test_work,test_rects,(2560,1392))

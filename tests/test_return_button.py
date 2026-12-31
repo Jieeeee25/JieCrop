@@ -88,7 +88,7 @@ class MorphTests(unittest.TestCase):
             self.assertEqual(b.text(),'返回原窗口')
             host.focus.side_effect=lambda source:setattr(source,'original',None)
             QTest.mouseClick(b,m.Qt.LeftButton);host.focus.assert_called_once_with(s)
-            self.assertIsNone(s.original);self.assertEqual(b.text(),'移至虚拟屏')
+            self.assertIsNone(s.original);self.assertEqual(b.text(),'聚焦')
             if os.getenv('JIECROP_PREVIEW_DIR'):b.grab().save(str(Path(os.environ['JIECROP_PREVIEW_DIR'])/'move-to-virtual.png'))
             s.park.side_effect=lambda:(setattr(s,'original',(1,)) or True)
             with patch.object(m,'virtual_work',return_value=(0,0,1000,1000)):
@@ -96,7 +96,7 @@ class MorphTests(unittest.TestCase):
             s.park.assert_called_once_with()
             self.assertTrue(s.original);self.assertEqual(b.text(),'返回原窗口')
             # Timer-driven parking and return also update the visible state.
-            s.original=None;v.sync_return_state();self.assertEqual(b.text(),'移至虚拟屏')
+            s.original=None;v.sync_return_state();self.assertEqual(b.text(),'聚焦')
             s.original=(1,);v.sync_return_state();self.assertEqual(b.text(),'返回原窗口')
         finally:v.close();QTest.qWait(30)
     def test_focus_restores_and_activates(self):

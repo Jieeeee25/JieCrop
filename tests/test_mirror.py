@@ -1,6 +1,3 @@
-import sys
-from pathlib import Path
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 from JieMirror import QApplication, QWidget, Host, Source, View, QPainter, QColor, Qt, gui, user, wt, time, bounds
 import sys
 from PySide6.QtTest import QTest
@@ -111,15 +108,11 @@ try:
     if work and '--geometry' not in sys.argv:
         multiple_windows(host, work)
     original = gui.GetWindowRect(h)
-    print('test hotkey', user.RegisterHotKey(wt.HWND(int(host.winId())), 1, 0x4003, ord('J')))
     host.sources[h] = s = Source(h)
     a = View(host, s)
     crop(a, -.24)
-    from unittest.mock import patch
-    with patch.object(gui, 'GetForegroundWindow', return_value=int(a.winId())):
-        gui.PostMessage(int(host.winId()), 0x312, 1, 0x4a0003)
-        wait(lambda: len(s.views) == 2)
-    b = next(iter(s.views-{a}))
+    # The preview menu still adds regions directly. Hotkeys use test_desktop_selection.
+    b = View(host, s)
     crop(b, .24)
     print(bounds(h), s.image.size(), color(a), color(b))
     assert color(a) == '#ff0000' and color(b) == '#0000ff'

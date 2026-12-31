@@ -33,7 +33,7 @@ class DiagnosticLog:
         except OSError:return
         self.running=True;self.heartbeat('startup')
         self.thread=threading.Thread(target=self._run,daemon=True,name='JieCropDiagnosticWriter')
-        self.thread.start();self.emit('app_start',pid=os.getpid(),schema=1,app_version='1.4.2')
+        self.thread.start();self.emit('app_start',pid=os.getpid(),schema=1,app_version='1.5.1')
     def close(self):
         if not self.running:return
         self.emit('app_stop');self.running=False
